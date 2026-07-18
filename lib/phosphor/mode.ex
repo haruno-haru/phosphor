@@ -150,12 +150,12 @@ defmodule Phosphor.Mode do
   def refresh_hz(%__MODULE__{vrefresh: v}), do: v * 1.0
 
   @doc """
-  Finds the first matching mode from a list.
+  Finds the best matching mode from a list.
 
   Accepts:
     * `:preferred` - first mode with `preferred?/1`, falling back to the first mode
-    * `{width, height}` - first progressive mode with matching dimensions (preferring highest refresh)
-    * `{width, height, target_hz}` - progressive mode matching dimensions within 0.6 Hz of `target_hz`
+    * `{width, height}` - progressive mode with matching dimensions, preferring highest refresh rate (using `preferred?/1` as tie-breaker)
+    * `{width, height, target_hz}` - progressive mode matching dimensions within 0.6 Hz of `target_hz`, preferring closest refresh rate
   """
   @spec find(
           [t()],
@@ -174,7 +174,7 @@ defmodule Phosphor.Mode do
   def find(modes, {w, h}) when is_integer(w) and is_integer(h) do
     modes
     |> Enum.filter(&(&1.hdisplay == w and &1.vdisplay == h and not interlaced?(&1)))
-    |> Enum.sort_by(&{if(preferred?(&1), do: 1, else: 0), refresh_hz(&1)}, :desc)
+    |> Enum.sort_by(&{refresh_hz(&1), if(preferred?(&1), do: 1, else: 0)}, :desc)
     |> case do
       [best | _] -> {:ok, best}
       [] -> {:error, :mode_not_found}
@@ -187,10 +187,32 @@ defmodule Phosphor.Mode do
       m.hdisplay == w and m.vdisplay == h and not interlaced?(m) and
         abs(refresh_hz(m) - hz) <= 0.6
     end)
-    |> Enum.sort_by(&{if(preferred?(&1), do: 1, else: 0), -abs(refresh_hz(&1) - hz)}, :desc)
+    |> Enum.sort_by(&{-abs(refresh_hz(&1) - hz), if(preferred?(&1), do: 1, else: 0)}, :desc)
     |> case do
       [best | _] -> {:ok, best}
       [] -> {:error, :mode_not_found}
+    end
+  end
+
+  @doc """
+  Formats a `%Phosphor.Mode{}` as `"3840x2160@60.0Hz"` (or `"1920x1080i@60.0Hz"`).
+  """
+  @spec format(t()) :: String.t()
+  def format(%__MODULE__{hdisplay: w, vdisplay: h} = mode) do
+    suffix = if interlaced?(mode), do: "i", else: ""
+    "#{w}x#{h}#{suffix}@#{refresh_hz(mode)}Hz"
+  end
+
+  defimpl String.Chars do
+    def to_string(%Phosphor.Mode{} = mode), do: Phosphor.Mode.format(mode)
+  end
+
+  defimpl Inspect do
+    import Inspect.Algebra
+
+    def inspect(%Phosphor.Mode{} = mode, _opts) do
+      pref = if Phosphor.Mode.preferred?(mode), do: " preferred", else: ""
+      concat(["#Phosphor.Mode<", Phosphor.Mode.format(mode), pref, ">"])
     end
   end
 end

@@ -10,7 +10,6 @@ defmodule Phosphor.HDR.Metadata do
   @metadata_type_hdmi_static_type1 0
   @infoframe_static_type1 0
 
-  # CTA-861.3 EOTF codes
   @eotf_to_code %{
     sdr: 0,
     traditional_hdr: 1,
@@ -60,7 +59,7 @@ defmodule Phosphor.HDR.Metadata do
   @doc """
   Builds an HDR10 (SMPTE ST 2084 PQ, BT.2020, D65) metadata struct.
 
-  Note that `min_display_mastering_luminance` uses CTA-861.3 units of `0.0001 cd/m^2`
+  `min_display_mastering_luminance` uses CTA-861.3 units of `0.0001 cd/m^2`
   (so `50` equals `0.005 nits`), while `max_display_mastering_luminance`, `max_cll`,
   and `max_fall` are in `1 cd/m^2` (`nits`).
   """
@@ -122,31 +121,30 @@ defmodule Phosphor.HDR.Metadata do
         max_cll: max_cll,
         max_fall: max_fall
       }) do
-    case Map.fetch(@eotf_to_code, eotf) do
-      {:ok, eotf_code} ->
-        blob = <<
-          @metadata_type_hdmi_static_type1::little-unsigned-32,
-          eotf_code::unsigned-8,
-          @infoframe_static_type1::unsigned-8,
-          p0x::little-unsigned-16,
-          p0y::little-unsigned-16,
-          p1x::little-unsigned-16,
-          p1y::little-unsigned-16,
-          p2x::little-unsigned-16,
-          p2y::little-unsigned-16,
-          wx::little-unsigned-16,
-          wy::little-unsigned-16,
-          max_lum::little-unsigned-16,
-          min_lum::little-unsigned-16,
-          max_cll::little-unsigned-16,
-          max_fall::little-unsigned-16,
-          0::little-unsigned-16
-        >>
+    u16_fields = [p0x, p0y, p1x, p1y, p2x, p2y, wx, wy, max_lum, min_lum, max_cll, max_fall]
 
-        {:ok, blob}
+    with {:ok, eotf_code} <- fetch_eotf(eotf),
+         :ok <- validate_u16_fields(u16_fields) do
+      blob = <<
+        @metadata_type_hdmi_static_type1::little-unsigned-32,
+        eotf_code::unsigned-8,
+        @infoframe_static_type1::unsigned-8,
+        p0x::little-unsigned-16,
+        p0y::little-unsigned-16,
+        p1x::little-unsigned-16,
+        p1y::little-unsigned-16,
+        p2x::little-unsigned-16,
+        p2y::little-unsigned-16,
+        wx::little-unsigned-16,
+        wy::little-unsigned-16,
+        max_lum::little-unsigned-16,
+        min_lum::little-unsigned-16,
+        max_cll::little-unsigned-16,
+        max_fall::little-unsigned-16,
+        0::little-unsigned-16
+      >>
 
-      :error ->
-        {:error, {:invalid_eotf, eotf}}
+      {:ok, blob}
     end
   end
 
@@ -172,8 +170,9 @@ defmodule Phosphor.HDR.Metadata do
         min_lum::little-unsigned-16,
         max_cll::little-unsigned-16,
         max_fall::little-unsigned-16,
-        _pad::binary
-      >>) do
+        pad::binary
+      >>)
+      when byte_size(pad) in [0, 2] do
     case Map.fetch(@code_to_eotf, eotf_code) do
       {:ok, eotf} ->
         {:ok,
@@ -193,4 +192,35 @@ defmodule Phosphor.HDR.Metadata do
   end
 
   def decode(_), do: {:error, :invalid_hdr_blob}
+
+  defp fetch_eotf(eotf) do
+    case Map.fetch(@eotf_to_code, eotf) do
+      {:ok, code} -> {:ok, code}
+      :error -> {:error, {:invalid_eotf, eotf}}
+    end
+  end
+
+  defp validate_u16_fields(fields) do
+    if Enum.all?(fields, &(is_integer(&1) and &1 >= 0 and &1 <= 0xFFFF)) do
+      :ok
+    else
+      {:error, :invalid_hdr_metadata}
+    end
+  end
+
+  defimpl Inspect do
+    import Inspect.Algebra
+
+    def inspect(%Phosphor.HDR.Metadata{eotf: eotf, max_cll: cll, max_fall: fall}, _opts) do
+      concat([
+        "#Phosphor.HDR.Metadata<",
+        to_string(eotf),
+        " max_cll=",
+        to_string(cll),
+        " max_fall=",
+        to_string(fall),
+        ">"
+      ])
+    end
+  end
 end

@@ -1,9 +1,8 @@
 /*
  * Phosphor - Pure Linux DRM/KMS UAPI NIF
  *
- * Uses standard Linux kernel DRM UAPI ioctls directly (<drm/drm.h>,
- * <drm/drm_mode.h>, <drm/drm_fourcc.h>) with zero external library
- * dependencies.
+ * Speaks directly to the Linux kernel DRM UAPI (<drm/drm.h>, <drm/drm_mode.h>,
+ * <drm/drm_fourcc.h>) with zero external library dependencies.
  */
 
 #define _GNU_SOURCE
@@ -16,6 +15,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,15 +32,28 @@
 #define DRM_RDWR O_RDWR
 #endif
 
-#ifndef DRM_EVENT_CRTC_SEQUENCE
-#define DRM_EVENT_CRTC_SEQUENCE 0x03
-#endif
+#define PHOSPHOR_MAX_RETRY 8
+#define PHOSPHOR_MAX_ATOMIC_OBJS 256U
+#define PHOSPHOR_MAX_ATOMIC_PROPS 8192U
+#define PHOSPHOR_MAX_EVENTS_PER_READ 64U
+
+typedef struct {
+    uint32_t handle;
+    uint32_t refcount;
+} gem_ref_entry_t;
 
 typedef struct {
     ErlNifMutex *lock;
     int fd;
     int closed;
     int selected;
+    int ever_selected;
+    int active_ops;
+    int has_monitor;
+    ErlNifMonitor select_mon;
+    gem_ref_entry_t *gem_refs;
+    size_t gem_refs_len;
+    size_t gem_refs_cap;
 } phosphor_dev_t;
 
 typedef struct {
@@ -60,8 +73,16 @@ typedef struct {
     int destroyed;
 } phosphor_buf_t;
 
+typedef struct {
+    ErlNifMutex *lock;
+    int fd;
+    int closed;
+    uint64_t size;
+} phosphor_dmabuf_t;
+
 static ErlNifResourceType *DEV_RES_TYPE = NULL;
 static ErlNifResourceType *BUF_RES_TYPE = NULL;
+static ErlNifResourceType *DMABUF_RES_TYPE = NULL;
 
 static ERL_NIF_TERM ATOM_OK;
 static ERL_NIF_TERM ATOM_ERROR;
@@ -78,7 +99,7 @@ static int drm_ioctl(int fd, unsigned long req, void *arg) {
     int ret;
     do {
         ret = ioctl(fd, req, arg);
-    } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+    } while (ret == -1 && errno == EINTR);
     return ret;
 }
 
@@ -114,7 +135,7 @@ static ERL_NIF_TERM make_error_atom(ErlNifEnv *env, const char *name) {
 }
 
 static ERL_NIF_TERM make_binary_from_str(ErlNifEnv *env, const char *s, size_t max_len) {
-    size_t len = strnlen(s, max_len);
+    size_t len = s ? strnlen(s, max_len) : 0;
     ERL_NIF_TERM bin;
     unsigned char *dst = enif_make_new_binary(env, len, &bin);
     if (len > 0) {
@@ -126,7 +147,7 @@ static ERL_NIF_TERM make_binary_from_str(ErlNifEnv *env, const char *s, size_t m
 static ERL_NIF_TERM make_binary_from_bytes(ErlNifEnv *env, const void *src, size_t len) {
     ERL_NIF_TERM bin;
     unsigned char *dst = enif_make_new_binary(env, len, &bin);
-    if (len > 0) {
+    if (len > 0 && src != NULL) {
         memcpy(dst, src, len);
     }
     return bin;
@@ -134,6 +155,9 @@ static ERL_NIF_TERM make_binary_from_bytes(ErlNifEnv *env, const void *src, size
 
 static ERL_NIF_TERM make_u32_list(ErlNifEnv *env, const uint32_t *arr, uint32_t count) {
     ERL_NIF_TERM list = enif_make_list(env, 0);
+    if (!arr || count == 0) {
+        return list;
+    }
     for (uint32_t i = count; i > 0; i--) {
         list = enif_make_list_cell(env, enif_make_uint(env, arr[i - 1]), list);
     }
@@ -142,6 +166,9 @@ static ERL_NIF_TERM make_u32_list(ErlNifEnv *env, const uint32_t *arr, uint32_t 
 
 static ERL_NIF_TERM make_u64_list(ErlNifEnv *env, const uint64_t *arr, uint32_t count) {
     ERL_NIF_TERM list = enif_make_list(env, 0);
+    if (!arr || count == 0) {
+        return list;
+    }
     for (uint32_t i = count; i > 0; i--) {
         list = enif_make_list_cell(env, enif_make_uint64(env, arr[i - 1]), list);
     }
@@ -161,17 +188,115 @@ static int get_bool_arg(ErlNifEnv *env, ERL_NIF_TERM term, int *out) {
     return 0;
 }
 
+static uint32_t min_u32(uint32_t a, uint32_t b) {
+    return a < b ? a : b;
+}
+
+/* ---------- Per-Device GEM Handle Refcounting ---------- */
+
+static int gem_ref_inc_locked(phosphor_dev_t *dev, uint32_t handle) {
+    if (handle == 0) return 1;
+    for (size_t i = 0; i < dev->gem_refs_len; i++) {
+        if (dev->gem_refs[i].handle == handle) {
+            dev->gem_refs[i].refcount++;
+            return 1;
+        }
+    }
+    if (dev->gem_refs_len == dev->gem_refs_cap) {
+        size_t new_cap = dev->gem_refs_cap ? dev->gem_refs_cap * 2 : 16;
+        gem_ref_entry_t *next = (gem_ref_entry_t *)realloc(dev->gem_refs, new_cap * sizeof(gem_ref_entry_t));
+        if (!next) {
+            return 0;
+        }
+        dev->gem_refs = next;
+        dev->gem_refs_cap = new_cap;
+    }
+    dev->gem_refs[dev->gem_refs_len].handle = handle;
+    dev->gem_refs[dev->gem_refs_len].refcount = 1;
+    dev->gem_refs_len++;
+    return 1;
+}
+
+/* Returns 1 if handle refcount hit 0 and should be closed in kernel, else 0. */
+static int gem_ref_dec_locked(phosphor_dev_t *dev, uint32_t handle) {
+    if (handle == 0) return 0;
+    for (size_t i = 0; i < dev->gem_refs_len; i++) {
+        if (dev->gem_refs[i].handle == handle) {
+            if (dev->gem_refs[i].refcount > 1) {
+                dev->gem_refs[i].refcount--;
+                return 0;
+            }
+            dev->gem_refs[i] = dev->gem_refs[dev->gem_refs_len - 1];
+            dev->gem_refs_len--;
+            return 1;
+        }
+    }
+    return 1;
+}
+
+/* ---------- Device FD Acquisition & Lifecycle ---------- */
+
+static int acquire_fd(phosphor_dev_t *dev, int *fd_out) {
+    enif_mutex_lock(dev->lock);
+    if (dev->closed || dev->fd < 0) {
+        enif_mutex_unlock(dev->lock);
+        return 0;
+    }
+    dev->active_ops++;
+    *fd_out = dev->fd;
+    enif_mutex_unlock(dev->lock);
+    return 1;
+}
+
+static void release_fd(phosphor_dev_t *dev) {
+    int fd_to_close = -1;
+    enif_mutex_lock(dev->lock);
+    if (dev->active_ops > 0) {
+        dev->active_ops--;
+    }
+    if (dev->closed && dev->active_ops == 0 && !dev->ever_selected && dev->fd >= 0) {
+        fd_to_close = dev->fd;
+        dev->fd = -1;
+    }
+    enif_mutex_unlock(dev->lock);
+    if (fd_to_close >= 0) {
+        close(fd_to_close);
+    }
+}
+
 static void dev_res_stop(ErlNifEnv *env, void *obj, ErlNifEvent event, int is_direct_call) {
     (void)env;
     (void)is_direct_call;
     phosphor_dev_t *dev = (phosphor_dev_t *)obj;
+    int fd_to_close = -1;
     enif_mutex_lock(dev->lock);
     dev->selected = 0;
-    if (dev->fd == (int)event && dev->fd >= 0) {
-        close(dev->fd);
+    dev->ever_selected = 0;
+    if (dev->closed && dev->active_ops == 0 && dev->fd == (int)event && dev->fd >= 0) {
+        fd_to_close = dev->fd;
         dev->fd = -1;
     }
     enif_mutex_unlock(dev->lock);
+    if (fd_to_close >= 0) {
+        close(fd_to_close);
+    }
+}
+
+static void dev_res_down(ErlNifEnv *env, void *obj, ErlNifPid *pid, ErlNifMonitor *mon) {
+    (void)pid;
+    (void)mon;
+    phosphor_dev_t *dev = (phosphor_dev_t *)obj;
+    int fd_to_stop = -1;
+    enif_mutex_lock(dev->lock);
+    dev->has_monitor = 0;
+    if (!dev->closed && dev->ever_selected && dev->fd >= 0) {
+        fd_to_stop = dev->fd;
+        dev->selected = 0;
+    }
+    enif_mutex_unlock(dev->lock);
+    if (fd_to_stop >= 0) {
+        enif_select(env, (ErlNifEvent)fd_to_stop, ERL_NIF_SELECT_STOP, dev, NULL, ATOM_OK);
+    }
 }
 
 static void dev_res_dtor(ErlNifEnv *env, void *obj) {
@@ -184,11 +309,19 @@ static void dev_res_dtor(ErlNifEnv *env, void *obj) {
             dev->fd = -1;
         }
         dev->closed = 1;
+        dev->selected = 0;
+        dev->ever_selected = 0;
+        free(dev->gem_refs);
+        dev->gem_refs = NULL;
+        dev->gem_refs_len = 0;
+        dev->gem_refs_cap = 0;
         enif_mutex_unlock(dev->lock);
         enif_mutex_destroy(dev->lock);
         dev->lock = NULL;
     }
 }
+
+/* ---------- Buffer & DMA-BUF Cleanup ---------- */
 
 static void buf_cleanup_locked(phosphor_buf_t *buf) {
     if (buf->destroyed) {
@@ -201,46 +334,59 @@ static void buf_cleanup_locked(phosphor_buf_t *buf) {
         buf->map = NULL;
     }
 
-    if (buf->dev != NULL) {
-        enif_mutex_lock(buf->dev->lock);
-        int fd = buf->dev->closed ? -1 : buf->dev->fd;
-        if (fd >= 0) {
-            if (buf->fb_id != 0) {
-                uint32_t fb_id = buf->fb_id;
-                drm_ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb_id);
-                buf->fb_id = 0;
-            }
-            if (buf->is_dumb && buf->handles[0] != 0) {
-                struct drm_mode_destroy_dumb dd;
-                memset(&dd, 0, sizeof(dd));
-                dd.handle = buf->handles[0];
-                drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
-                buf->handles[0] = 0;
-            } else {
-                for (int i = 0; i < buf->handle_count; i++) {
-                    uint32_t h = buf->handles[i];
-                    if (h == 0) continue;
-                    int dup = 0;
-                    for (int j = 0; j < i; j++) {
-                        if (buf->handles[j] == h) {
-                            dup = 1;
-                            break;
-                        }
-                    }
-                    if (!dup) {
-                        struct drm_gem_close gc;
-                        memset(&gc, 0, sizeof(gc));
-                        gc.handle = h;
-                        drm_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
-                    }
-                    buf->handles[i] = 0;
+    phosphor_dev_t *dev = buf->dev;
+    buf->dev = NULL;
+    if (dev == NULL) {
+        return;
+    }
+
+    int fd = -1;
+    if (acquire_fd(dev, &fd)) {
+        if (buf->fb_id != 0) {
+            uint32_t fb_id = buf->fb_id;
+            drm_ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb_id);
+            buf->fb_id = 0;
+        }
+
+        uint32_t to_close[4] = {0, 0, 0, 0};
+        int to_close_cnt = 0;
+
+        enif_mutex_lock(dev->lock);
+        for (int i = 0; i < buf->handle_count; i++) {
+            uint32_t h = buf->handles[i];
+            buf->handles[i] = 0;
+            if (h == 0) continue;
+            int dup = 0;
+            for (int j = 0; j < to_close_cnt; j++) {
+                if (to_close[j] == h) {
+                    dup = 1;
+                    break;
                 }
             }
+            if (!dup && gem_ref_dec_locked(dev, h)) {
+                to_close[to_close_cnt++] = h;
+            }
         }
-        enif_mutex_unlock(buf->dev->lock);
-        enif_release_resource(buf->dev);
-        buf->dev = NULL;
+        enif_mutex_unlock(dev->lock);
+
+        for (int i = 0; i < to_close_cnt; i++) {
+            if (buf->is_dumb && i == 0) {
+                struct drm_mode_destroy_dumb dd;
+                memset(&dd, 0, sizeof(dd));
+                dd.handle = to_close[i];
+                drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+            } else {
+                struct drm_gem_close gc;
+                memset(&gc, 0, sizeof(gc));
+                gc.handle = to_close[i];
+                drm_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
+            }
+        }
+
+        release_fd(dev);
     }
+
+    enif_release_resource(dev);
 }
 
 static void buf_res_dtor(ErlNifEnv *env, void *obj) {
@@ -255,15 +401,20 @@ static void buf_res_dtor(ErlNifEnv *env, void *obj) {
     }
 }
 
-static int get_open_fd(phosphor_dev_t *dev, int *fd_out) {
-    enif_mutex_lock(dev->lock);
-    int fd = dev->closed ? -1 : dev->fd;
-    enif_mutex_unlock(dev->lock);
-    if (fd < 0) {
-        return 0;
+static void dmabuf_res_dtor(ErlNifEnv *env, void *obj) {
+    (void)env;
+    phosphor_dmabuf_t *dmabuf = (phosphor_dmabuf_t *)obj;
+    if (dmabuf->lock) {
+        enif_mutex_lock(dmabuf->lock);
+        if (dmabuf->fd >= 0) {
+            close(dmabuf->fd);
+            dmabuf->fd = -1;
+        }
+        dmabuf->closed = 1;
+        enif_mutex_unlock(dmabuf->lock);
+        enif_mutex_destroy(dmabuf->lock);
+        dmabuf->lock = NULL;
     }
-    *fd_out = fd;
-    return 1;
 }
 
 /* ---------- Device NIFs ---------- */
@@ -280,7 +431,8 @@ static ERL_NIF_TERM nif_device_open(ErlNifEnv *env, int argc, const ERL_NIF_TERM
         return enif_make_badarg(env);
     }
 
-    if (path_bin.size == 0 || path_bin.size > 4095) {
+    if (path_bin.size == 0 || path_bin.size > 4095 ||
+        memchr(path_bin.data, '\0', path_bin.size) != NULL) {
         return make_error_atom(env, "einval");
     }
 
@@ -317,10 +469,25 @@ static ERL_NIF_TERM nif_device_open(ErlNifEnv *env, int argc, const ERL_NIF_TERM
         return make_error_errno(env, err);
     }
 
-    char *v_name = ver.name_len ? (char *)calloc(1, ver.name_len + 1) : NULL;
-    char *v_date = ver.date_len ? (char *)calloc(1, ver.date_len + 1) : NULL;
-    char *v_desc = ver.desc_len ? (char *)calloc(1, ver.desc_len + 1) : NULL;
+    size_t name_cap = ver.name_len > 4096 ? 4096 : ver.name_len;
+    size_t date_cap = ver.date_len > 4096 ? 4096 : ver.date_len;
+    size_t desc_cap = ver.desc_len > 4096 ? 4096 : ver.desc_len;
 
+    char *v_name = name_cap ? (char *)calloc(1, name_cap + 1) : NULL;
+    char *v_date = date_cap ? (char *)calloc(1, date_cap + 1) : NULL;
+    char *v_desc = desc_cap ? (char *)calloc(1, desc_cap + 1) : NULL;
+
+    if ((name_cap && !v_name) || (date_cap && !v_date) || (desc_cap && !v_desc)) {
+        free(v_name);
+        free(v_date);
+        free(v_desc);
+        close(fd);
+        return make_error_atom(env, "enomem");
+    }
+
+    ver.name_len = name_cap;
+    ver.date_len = date_cap;
+    ver.desc_len = desc_cap;
     ver.name = v_name;
     ver.date = v_date;
     ver.desc = v_desc;
@@ -341,7 +508,8 @@ static ERL_NIF_TERM nif_device_open(ErlNifEnv *env, int argc, const ERL_NIF_TERM
         close(fd);
         return make_error_atom(env, "enomem");
     }
-
+    memset(dev, 0, sizeof(*dev));
+    dev->fd = -1;
     dev->lock = enif_mutex_create("phosphor_dev");
     if (!dev->lock) {
         enif_release_resource(dev);
@@ -352,8 +520,10 @@ static ERL_NIF_TERM nif_device_open(ErlNifEnv *env, int argc, const ERL_NIF_TERM
         return make_error_atom(env, "enomem");
     }
     dev->fd = fd;
-    dev->closed = 0;
-    dev->selected = 0;
+
+    size_t name_len = ver.name_len < name_cap ? ver.name_len : name_cap;
+    size_t date_len = ver.date_len < date_cap ? ver.date_len : date_cap;
+    size_t desc_len = ver.desc_len < desc_cap ? ver.desc_len : desc_cap;
 
     ERL_NIF_TERM keys[8] = {
         enif_make_atom(env, "name"),
@@ -366,9 +536,9 @@ static ERL_NIF_TERM nif_device_open(ErlNifEnv *env, int argc, const ERL_NIF_TERM
         enif_make_atom(env, "atomic")
     };
     ERL_NIF_TERM vals[8] = {
-        make_binary_from_str(env, v_name ? v_name : "", ver.name_len),
-        make_binary_from_str(env, v_date ? v_date : "", ver.date_len),
-        make_binary_from_str(env, v_desc ? v_desc : "", ver.desc_len),
+        make_binary_from_str(env, v_name, name_len),
+        make_binary_from_str(env, v_date, date_len),
+        make_binary_from_str(env, v_desc, desc_len),
         enif_make_int(env, ver.version_major),
         enif_make_int(env, ver.version_minor),
         enif_make_int(env, ver.version_patchlevel),
@@ -396,32 +566,50 @@ static ERL_NIF_TERM nif_device_close(ErlNifEnv *env, int argc, const ERL_NIF_TER
     }
 
     int fd_to_stop = -1;
-    int was_selected = 0;
+    int was_ever_selected = 0;
+    int close_now = 0;
+    int had_monitor = 0;
+    ErlNifMonitor mon_copy;
 
     enif_mutex_lock(dev->lock);
     if (!dev->closed && dev->fd >= 0) {
         dev->closed = 1;
         fd_to_stop = dev->fd;
-        was_selected = dev->selected;
-        if (!was_selected) {
+        was_ever_selected = dev->ever_selected;
+        if (dev->has_monitor) {
+            had_monitor = 1;
+            mon_copy = dev->select_mon;
+            dev->has_monitor = 0;
+        }
+        if (!was_ever_selected && dev->active_ops == 0) {
             dev->fd = -1;
+            close_now = 1;
         }
     }
     enif_mutex_unlock(dev->lock);
 
+    if (had_monitor) {
+        enif_demonitor_process(env, dev, &mon_copy);
+    }
+
     if (fd_to_stop >= 0) {
-        if (was_selected) {
+        if (was_ever_selected) {
             int sret = enif_select(env, (ErlNifEvent)fd_to_stop, ERL_NIF_SELECT_STOP, dev, NULL, ATOM_OK);
-            if (!(sret & (ERL_NIF_SELECT_STOP_CALLED | ERL_NIF_SELECT_STOP_SCHEDULED))) {
+            if (sret < 0 || !(sret & (ERL_NIF_SELECT_STOP_CALLED | ERL_NIF_SELECT_STOP_SCHEDULED))) {
+                int fallback_fd = -1;
                 enif_mutex_lock(dev->lock);
-                if (dev->fd == fd_to_stop) {
-                    close(dev->fd);
+                dev->selected = 0;
+                dev->ever_selected = 0;
+                if (dev->active_ops == 0 && dev->fd == fd_to_stop) {
+                    fallback_fd = dev->fd;
                     dev->fd = -1;
-                    dev->selected = 0;
                 }
                 enif_mutex_unlock(dev->lock);
+                if (fallback_fd >= 0) {
+                    close(fallback_fd);
+                }
             }
-        } else {
+        } else if (close_now) {
             close(fd_to_stop);
         }
     }
@@ -434,9 +622,12 @@ static ERL_NIF_TERM nif_device_set_master(ErlNifEnv *env, int argc, const ERL_NI
     if (argc != 1 || !enif_get_resource(env, argv[0], DEV_RES_TYPE, (void **)&dev)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
-    if (drm_ioctl(fd, DRM_IOCTL_SET_MASTER, NULL) != 0) {
-        return make_error_errno(env, errno);
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    int ret = drm_ioctl(fd, DRM_IOCTL_SET_MASTER, NULL);
+    int err = errno;
+    release_fd(dev);
+    if (ret != 0) {
+        return make_error_errno(env, err);
     }
     return ATOM_OK;
 }
@@ -447,9 +638,12 @@ static ERL_NIF_TERM nif_device_drop_master(ErlNifEnv *env, int argc, const ERL_N
     if (argc != 1 || !enif_get_resource(env, argv[0], DEV_RES_TYPE, (void **)&dev)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
-    if (drm_ioctl(fd, DRM_IOCTL_DROP_MASTER, NULL) != 0) {
-        return make_error_errno(env, errno);
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    int ret = drm_ioctl(fd, DRM_IOCTL_DROP_MASTER, NULL);
+    int err = errno;
+    release_fd(dev);
+    if (ret != 0) {
+        return make_error_errno(env, err);
     }
     return ATOM_OK;
 }
@@ -463,13 +657,16 @@ static ERL_NIF_TERM nif_device_get_cap(ErlNifEnv *env, int argc, const ERL_NIF_T
         !enif_get_uint64(env, argv[1], &cap_id)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     struct drm_get_cap gc;
     memset(&gc, 0, sizeof(gc));
     gc.capability = cap_id;
-    if (drm_ioctl(fd, DRM_IOCTL_GET_CAP, &gc) != 0) {
-        return make_error_errno(env, errno);
+    int ret = drm_ioctl(fd, DRM_IOCTL_GET_CAP, &gc);
+    int err = errno;
+    release_fd(dev);
+    if (ret != 0) {
+        return make_error_errno(env, err);
     }
     return enif_make_tuple2(env, ATOM_OK, enif_make_uint64(env, gc.value));
 }
@@ -480,32 +677,74 @@ static ERL_NIF_TERM nif_device_get_resources(ErlNifEnv *env, int argc, const ERL
     if (argc != 1 || !enif_get_resource(env, argv[0], DEV_RES_TYPE, (void **)&dev)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     struct drm_mode_card_res res;
-    memset(&res, 0, sizeof(res));
-    if (drm_ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0) {
-        return make_error_errno(env, errno);
+    uint32_t *fbs = NULL, *crtcs = NULL, *conns = NULL, *encs = NULL;
+    uint32_t alloc_fbs = 0, alloc_crtcs = 0, alloc_conns = 0, alloc_encs = 0;
+
+    for (int attempt = 0; attempt < PHOSPHOR_MAX_RETRY; attempt++) {
+        memset(&res, 0, sizeof(res));
+        if (drm_ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0) {
+            int err = errno;
+            release_fd(dev);
+            return make_error_errno(env, err);
+        }
+
+        alloc_fbs = res.count_fbs;
+        alloc_crtcs = res.count_crtcs;
+        alloc_conns = res.count_connectors;
+        alloc_encs = res.count_encoders;
+
+        fbs = alloc_fbs ? (uint32_t *)calloc(alloc_fbs, sizeof(uint32_t)) : NULL;
+        crtcs = alloc_crtcs ? (uint32_t *)calloc(alloc_crtcs, sizeof(uint32_t)) : NULL;
+        conns = alloc_conns ? (uint32_t *)calloc(alloc_conns, sizeof(uint32_t)) : NULL;
+        encs = alloc_encs ? (uint32_t *)calloc(alloc_encs, sizeof(uint32_t)) : NULL;
+
+        if ((alloc_fbs && !fbs) || (alloc_crtcs && !crtcs) ||
+            (alloc_conns && !conns) || (alloc_encs && !encs)) {
+            free(fbs);
+            free(crtcs);
+            free(conns);
+            free(encs);
+            release_fd(dev);
+            return make_error_atom(env, "enomem");
+        }
+
+        res.fb_id_ptr = (uint64_t)(uintptr_t)fbs;
+        res.crtc_id_ptr = (uint64_t)(uintptr_t)crtcs;
+        res.connector_id_ptr = (uint64_t)(uintptr_t)conns;
+        res.encoder_id_ptr = (uint64_t)(uintptr_t)encs;
+
+        if (drm_ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0) {
+            int err = errno;
+            free(fbs);
+            free(crtcs);
+            free(conns);
+            free(encs);
+            release_fd(dev);
+            return make_error_errno(env, err);
+        }
+
+        if (res.count_fbs <= alloc_fbs &&
+            res.count_crtcs <= alloc_crtcs &&
+            res.count_connectors <= alloc_conns &&
+            res.count_encoders <= alloc_encs) {
+            break;
+        }
+
+        free(fbs); fbs = NULL;
+        free(crtcs); crtcs = NULL;
+        free(conns); conns = NULL;
+        free(encs); encs = NULL;
+
+        if (attempt == PHOSPHOR_MAX_RETRY - 1) {
+            release_fd(dev);
+            return make_error_errno(env, EAGAIN);
+        }
     }
 
-    uint32_t *fbs = res.count_fbs ? (uint32_t *)calloc(res.count_fbs, sizeof(uint32_t)) : NULL;
-    uint32_t *crtcs = res.count_crtcs ? (uint32_t *)calloc(res.count_crtcs, sizeof(uint32_t)) : NULL;
-    uint32_t *conns = res.count_connectors ? (uint32_t *)calloc(res.count_connectors, sizeof(uint32_t)) : NULL;
-    uint32_t *encs = res.count_encoders ? (uint32_t *)calloc(res.count_encoders, sizeof(uint32_t)) : NULL;
-
-    res.fb_id_ptr = (uint64_t)(uintptr_t)fbs;
-    res.crtc_id_ptr = (uint64_t)(uintptr_t)crtcs;
-    res.connector_id_ptr = (uint64_t)(uintptr_t)conns;
-    res.encoder_id_ptr = (uint64_t)(uintptr_t)encs;
-
-    if (drm_ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0) {
-        int err = errno;
-        free(fbs);
-        free(crtcs);
-        free(conns);
-        free(encs);
-        return make_error_errno(env, err);
-    }
+    release_fd(dev);
 
     ERL_NIF_TERM keys[8] = {
         enif_make_atom(env, "fb_ids"),
@@ -518,10 +757,10 @@ static ERL_NIF_TERM nif_device_get_resources(ErlNifEnv *env, int argc, const ERL
         enif_make_atom(env, "max_height")
     };
     ERL_NIF_TERM vals[8] = {
-        make_u32_list(env, fbs, res.count_fbs),
-        make_u32_list(env, crtcs, res.count_crtcs),
-        make_u32_list(env, conns, res.count_connectors),
-        make_u32_list(env, encs, res.count_encoders),
+        make_u32_list(env, fbs, min_u32(res.count_fbs, alloc_fbs)),
+        make_u32_list(env, crtcs, min_u32(res.count_crtcs, alloc_crtcs)),
+        make_u32_list(env, conns, min_u32(res.count_connectors, alloc_conns)),
+        make_u32_list(env, encs, min_u32(res.count_encoders, alloc_encs)),
         enif_make_uint(env, res.min_width),
         enif_make_uint(env, res.max_width),
         enif_make_uint(env, res.min_height),
@@ -549,49 +788,107 @@ static ERL_NIF_TERM nif_device_get_connector(ErlNifEnv *env, int argc, const ERL
         !get_bool_arg(env, argv[2], &probe)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     struct drm_mode_get_connector conn;
     struct drm_mode_modeinfo dummy_mode;
-    memset(&conn, 0, sizeof(conn));
-    memset(&dummy_mode, 0, sizeof(dummy_mode));
-    conn.connector_id = conn_id;
-    if (!probe) {
-        conn.count_modes = 1;
-        conn.modes_ptr = (uint64_t)(uintptr_t)&dummy_mode;
+    uint32_t *props = NULL, *encs = NULL;
+    uint64_t *prop_vals = NULL;
+    struct drm_mode_modeinfo *modes = NULL;
+    uint32_t alloc_props = 0, alloc_modes = 0, alloc_encs = 0;
+
+    for (int attempt = 0; attempt < PHOSPHOR_MAX_RETRY; attempt++) {
+        memset(&conn, 0, sizeof(conn));
+        memset(&dummy_mode, 0, sizeof(dummy_mode));
+        conn.connector_id = conn_id;
+        if (!probe) {
+            conn.count_modes = 1;
+            conn.modes_ptr = (uint64_t)(uintptr_t)&dummy_mode;
+        }
+
+        if (drm_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0) {
+            int err = errno;
+            release_fd(dev);
+            return make_error_errno(env, err);
+        }
+
+        alloc_props = conn.count_props;
+        alloc_modes = conn.count_modes;
+        alloc_encs = conn.count_encoders;
+
+        props = alloc_props ? (uint32_t *)calloc(alloc_props, sizeof(uint32_t)) : NULL;
+        prop_vals = alloc_props ? (uint64_t *)calloc(alloc_props, sizeof(uint64_t)) : NULL;
+        modes = alloc_modes ? (struct drm_mode_modeinfo *)calloc(alloc_modes, sizeof(struct drm_mode_modeinfo)) : NULL;
+        encs = alloc_encs ? (uint32_t *)calloc(alloc_encs, sizeof(uint32_t)) : NULL;
+
+        if ((alloc_props && (!props || !prop_vals)) ||
+            (alloc_modes && !modes) ||
+            (alloc_encs && !encs)) {
+            free(props);
+            free(prop_vals);
+            free(modes);
+            free(encs);
+            release_fd(dev);
+            return make_error_atom(env, "enomem");
+        }
+
+        conn.props_ptr = (uint64_t)(uintptr_t)props;
+        conn.prop_values_ptr = (uint64_t)(uintptr_t)prop_vals;
+        conn.encoders_ptr = (uint64_t)(uintptr_t)encs;
+
+        if (!probe && alloc_modes == 0) {
+            /* Keep non-zero dummy_mode so kernel skips fill_modes() when probe == false */
+            conn.count_modes = 1;
+            conn.modes_ptr = (uint64_t)(uintptr_t)&dummy_mode;
+        } else {
+            conn.modes_ptr = (uint64_t)(uintptr_t)modes;
+        }
+
+        if (drm_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0) {
+            int err = errno;
+            free(props);
+            free(prop_vals);
+            free(modes);
+            free(encs);
+            release_fd(dev);
+            return make_error_errno(env, err);
+        }
+
+        int modes_ok = (!probe && alloc_modes == 0)
+                           ? (conn.count_modes == 0)
+                           : (conn.count_modes <= alloc_modes);
+
+        if (conn.count_props <= alloc_props &&
+            conn.count_encoders <= alloc_encs &&
+            modes_ok) {
+            break;
+        }
+
+        free(props); props = NULL;
+        free(prop_vals); prop_vals = NULL;
+        free(modes); modes = NULL;
+        free(encs); encs = NULL;
+
+        if (attempt == PHOSPHOR_MAX_RETRY - 1) {
+            release_fd(dev);
+            return make_error_errno(env, EAGAIN);
+        }
     }
 
-    if (drm_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0) {
-        return make_error_errno(env, errno);
-    }
+    release_fd(dev);
 
-    uint32_t *props = conn.count_props ? (uint32_t *)calloc(conn.count_props, sizeof(uint32_t)) : NULL;
-    uint64_t *prop_vals = conn.count_props ? (uint64_t *)calloc(conn.count_props, sizeof(uint64_t)) : NULL;
-    struct drm_mode_modeinfo *modes = conn.count_modes ? (struct drm_mode_modeinfo *)calloc(conn.count_modes, sizeof(struct drm_mode_modeinfo)) : NULL;
-    uint32_t *encs = conn.count_encoders ? (uint32_t *)calloc(conn.count_encoders, sizeof(uint32_t)) : NULL;
-
-    conn.props_ptr = (uint64_t)(uintptr_t)props;
-    conn.prop_values_ptr = (uint64_t)(uintptr_t)prop_vals;
-    conn.modes_ptr = (uint64_t)(uintptr_t)modes;
-    conn.encoders_ptr = (uint64_t)(uintptr_t)encs;
-
-    if (drm_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0) {
-        int err = errno;
-        free(props);
-        free(prop_vals);
-        free(modes);
-        free(encs);
-        return make_error_errno(env, err);
-    }
+    uint32_t safe_modes = modes ? min_u32(conn.count_modes, alloc_modes) : 0;
+    uint32_t safe_props = (props && prop_vals) ? min_u32(conn.count_props, alloc_props) : 0;
+    uint32_t safe_encs = encs ? min_u32(conn.count_encoders, alloc_encs) : 0;
 
     ERL_NIF_TERM mode_list = enif_make_list(env, 0);
-    for (uint32_t i = conn.count_modes; i > 0; i--) {
+    for (uint32_t i = safe_modes; i > 0; i--) {
         ERL_NIF_TERM mb = make_binary_from_bytes(env, &modes[i - 1], sizeof(struct drm_mode_modeinfo));
         mode_list = enif_make_list_cell(env, mb, mode_list);
     }
 
     ERL_NIF_TERM prop_list = enif_make_list(env, 0);
-    for (uint32_t i = conn.count_props; i > 0; i--) {
+    for (uint32_t i = safe_props; i > 0; i--) {
         ERL_NIF_TERM pair = enif_make_tuple2(env, enif_make_uint(env, props[i - 1]), enif_make_uint64(env, prop_vals[i - 1]));
         prop_list = enif_make_list_cell(env, pair, prop_list);
     }
@@ -620,7 +917,7 @@ static ERL_NIF_TERM nif_device_get_connector(ErlNifEnv *env, int argc, const ERL
         enif_make_uint(env, conn.subpixel),
         mode_list,
         prop_list,
-        make_u32_list(env, encs, conn.count_encoders)
+        make_u32_list(env, encs, safe_encs)
     };
 
     free(props);
@@ -642,13 +939,16 @@ static ERL_NIF_TERM nif_device_get_encoder(ErlNifEnv *env, int argc, const ERL_N
         !enif_get_uint(env, argv[1], &enc_id)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     struct drm_mode_get_encoder enc;
     memset(&enc, 0, sizeof(enc));
     enc.encoder_id = enc_id;
-    if (drm_ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) != 0) {
-        return make_error_errno(env, errno);
+    int ret = drm_ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc);
+    int err = errno;
+    release_fd(dev);
+    if (ret != 0) {
+        return make_error_errno(env, err);
     }
 
     ERL_NIF_TERM keys[5] = {
@@ -679,13 +979,16 @@ static ERL_NIF_TERM nif_device_get_crtc(ErlNifEnv *env, int argc, const ERL_NIF_
         !enif_get_uint(env, argv[1], &crtc_id)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     struct drm_mode_crtc crtc;
     memset(&crtc, 0, sizeof(crtc));
     crtc.crtc_id = crtc_id;
-    if (drm_ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &crtc) != 0) {
-        return make_error_errno(env, errno);
+    int ret = drm_ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &crtc);
+    int err = errno;
+    release_fd(dev);
+    if (ret != 0) {
+        return make_error_errno(env, err);
     }
 
     ERL_NIF_TERM keys[7] = {
@@ -717,23 +1020,49 @@ static ERL_NIF_TERM nif_device_get_plane_resources(ErlNifEnv *env, int argc, con
     if (argc != 1 || !enif_get_resource(env, argv[0], DEV_RES_TYPE, (void **)&dev)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     struct drm_mode_get_plane_res pres;
-    memset(&pres, 0, sizeof(pres));
-    if (drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) != 0) {
-        return make_error_errno(env, errno);
-    }
+    uint32_t *planes = NULL;
+    uint32_t alloc_planes = 0;
 
-    uint32_t *planes = pres.count_planes ? (uint32_t *)calloc(pres.count_planes, sizeof(uint32_t)) : NULL;
-    pres.plane_id_ptr = (uint64_t)(uintptr_t)planes;
-    if (drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) != 0) {
-        int err = errno;
+    for (int attempt = 0; attempt < PHOSPHOR_MAX_RETRY; attempt++) {
+        memset(&pres, 0, sizeof(pres));
+        if (drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) != 0) {
+            int err = errno;
+            release_fd(dev);
+            return make_error_errno(env, err);
+        }
+
+        alloc_planes = pres.count_planes;
+        planes = alloc_planes ? (uint32_t *)calloc(alloc_planes, sizeof(uint32_t)) : NULL;
+        if (alloc_planes && !planes) {
+            release_fd(dev);
+            return make_error_atom(env, "enomem");
+        }
+
+        pres.plane_id_ptr = (uint64_t)(uintptr_t)planes;
+        if (drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) != 0) {
+            int err = errno;
+            free(planes);
+            release_fd(dev);
+            return make_error_errno(env, err);
+        }
+
+        if (pres.count_planes <= alloc_planes) {
+            break;
+        }
         free(planes);
-        return make_error_errno(env, err);
+        planes = NULL;
+        if (attempt == PHOSPHOR_MAX_RETRY - 1) {
+            release_fd(dev);
+            return make_error_errno(env, EAGAIN);
+        }
     }
 
-    ERL_NIF_TERM list = make_u32_list(env, planes, pres.count_planes);
+    release_fd(dev);
+
+    ERL_NIF_TERM list = make_u32_list(env, planes, min_u32(pres.count_planes, alloc_planes));
     free(planes);
     return enif_make_tuple2(env, ATOM_OK, list);
 }
@@ -747,22 +1076,48 @@ static ERL_NIF_TERM nif_device_get_plane(ErlNifEnv *env, int argc, const ERL_NIF
         !enif_get_uint(env, argv[1], &plane_id)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     struct drm_mode_get_plane pl;
-    memset(&pl, 0, sizeof(pl));
-    pl.plane_id = plane_id;
-    if (drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &pl) != 0) {
-        return make_error_errno(env, errno);
+    uint32_t *formats = NULL;
+    uint32_t alloc_formats = 0;
+
+    for (int attempt = 0; attempt < PHOSPHOR_MAX_RETRY; attempt++) {
+        memset(&pl, 0, sizeof(pl));
+        pl.plane_id = plane_id;
+        if (drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &pl) != 0) {
+            int err = errno;
+            release_fd(dev);
+            return make_error_errno(env, err);
+        }
+
+        alloc_formats = pl.count_format_types;
+        formats = alloc_formats ? (uint32_t *)calloc(alloc_formats, sizeof(uint32_t)) : NULL;
+        if (alloc_formats && !formats) {
+            release_fd(dev);
+            return make_error_atom(env, "enomem");
+        }
+
+        pl.format_type_ptr = (uint64_t)(uintptr_t)formats;
+        if (drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &pl) != 0) {
+            int err = errno;
+            free(formats);
+            release_fd(dev);
+            return make_error_errno(env, err);
+        }
+
+        if (pl.count_format_types <= alloc_formats) {
+            break;
+        }
+        free(formats);
+        formats = NULL;
+        if (attempt == PHOSPHOR_MAX_RETRY - 1) {
+            release_fd(dev);
+            return make_error_errno(env, EAGAIN);
+        }
     }
 
-    uint32_t *formats = pl.count_format_types ? (uint32_t *)calloc(pl.count_format_types, sizeof(uint32_t)) : NULL;
-    pl.format_type_ptr = (uint64_t)(uintptr_t)formats;
-    if (drm_ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &pl) != 0) {
-        int err = errno;
-        free(formats);
-        return make_error_errno(env, err);
-    }
+    release_fd(dev);
 
     ERL_NIF_TERM keys[6] = {
         enif_make_atom(env, "id"),
@@ -778,7 +1133,7 @@ static ERL_NIF_TERM nif_device_get_plane(ErlNifEnv *env, int argc, const ERL_NIF
         enif_make_uint(env, pl.fb_id),
         enif_make_uint(env, pl.possible_crtcs),
         enif_make_uint(env, pl.gamma_size),
-        make_u32_list(env, formats, pl.count_format_types)
+        make_u32_list(env, formats, min_u32(pl.count_format_types, alloc_formats))
     };
 
     free(formats);
@@ -798,30 +1153,60 @@ static ERL_NIF_TERM nif_device_get_object_properties(ErlNifEnv *env, int argc, c
         !enif_get_uint(env, argv[2], &obj_type)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     struct drm_mode_obj_get_properties op;
-    memset(&op, 0, sizeof(op));
-    op.obj_id = obj_id;
-    op.obj_type = obj_type;
-    if (drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &op) != 0) {
-        return make_error_errno(env, errno);
+    uint32_t *props = NULL;
+    uint64_t *vals = NULL;
+    uint32_t alloc_props = 0;
+
+    for (int attempt = 0; attempt < PHOSPHOR_MAX_RETRY; attempt++) {
+        memset(&op, 0, sizeof(op));
+        op.obj_id = obj_id;
+        op.obj_type = obj_type;
+        if (drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &op) != 0) {
+            int err = errno;
+            release_fd(dev);
+            return make_error_errno(env, err);
+        }
+
+        alloc_props = op.count_props;
+        props = alloc_props ? (uint32_t *)calloc(alloc_props, sizeof(uint32_t)) : NULL;
+        vals = alloc_props ? (uint64_t *)calloc(alloc_props, sizeof(uint64_t)) : NULL;
+        if (alloc_props && (!props || !vals)) {
+            free(props);
+            free(vals);
+            release_fd(dev);
+            return make_error_atom(env, "enomem");
+        }
+
+        op.props_ptr = (uint64_t)(uintptr_t)props;
+        op.prop_values_ptr = (uint64_t)(uintptr_t)vals;
+
+        if (drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &op) != 0) {
+            int err = errno;
+            free(props);
+            free(vals);
+            release_fd(dev);
+            return make_error_errno(env, err);
+        }
+
+        if (op.count_props <= alloc_props) {
+            break;
+        }
+        free(props); props = NULL;
+        free(vals); vals = NULL;
+        if (attempt == PHOSPHOR_MAX_RETRY - 1) {
+            release_fd(dev);
+            return make_error_errno(env, EAGAIN);
+        }
     }
 
-    uint32_t *props = op.count_props ? (uint32_t *)calloc(op.count_props, sizeof(uint32_t)) : NULL;
-    uint64_t *vals = op.count_props ? (uint64_t *)calloc(op.count_props, sizeof(uint64_t)) : NULL;
-    op.props_ptr = (uint64_t)(uintptr_t)props;
-    op.prop_values_ptr = (uint64_t)(uintptr_t)vals;
+    release_fd(dev);
 
-    if (drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &op) != 0) {
-        int err = errno;
-        free(props);
-        free(vals);
-        return make_error_errno(env, err);
-    }
-
+    uint32_t safe_props = (props && vals) ? min_u32(op.count_props, alloc_props) : 0;
     ERL_NIF_TERM list = enif_make_list(env, 0);
-    for (uint32_t i = op.count_props; i > 0; i--) {
+    for (uint32_t i = safe_props; i > 0; i--) {
         ERL_NIF_TERM pair = enif_make_tuple2(env, enif_make_uint(env, props[i - 1]), enif_make_uint64(env, vals[i - 1]));
         list = enif_make_list_cell(env, pair, list);
     }
@@ -840,35 +1225,70 @@ static ERL_NIF_TERM nif_device_get_property(ErlNifEnv *env, int argc, const ERL_
         !enif_get_uint(env, argv[1], &prop_id)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     struct drm_mode_get_property prop;
-    memset(&prop, 0, sizeof(prop));
-    prop.prop_id = prop_id;
-    if (drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &prop) != 0) {
-        return make_error_errno(env, errno);
+    uint64_t *values = NULL;
+    struct drm_mode_property_enum *enums = NULL;
+    uint32_t alloc_values = 0, alloc_enums = 0;
+
+    for (int attempt = 0; attempt < PHOSPHOR_MAX_RETRY; attempt++) {
+        memset(&prop, 0, sizeof(prop));
+        prop.prop_id = prop_id;
+        if (drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &prop) != 0) {
+            int err = errno;
+            release_fd(dev);
+            return make_error_errno(env, err);
+        }
+
+        int want_enums = (prop.flags & (DRM_MODE_PROP_ENUM | DRM_MODE_PROP_BITMASK)) != 0;
+        alloc_values = prop.count_values;
+        alloc_enums = want_enums ? prop.count_enum_blobs : 0;
+
+        values = alloc_values ? (uint64_t *)calloc(alloc_values, sizeof(uint64_t)) : NULL;
+        enums = alloc_enums ? (struct drm_mode_property_enum *)calloc(alloc_enums, sizeof(struct drm_mode_property_enum)) : NULL;
+        if ((alloc_values && !values) || (alloc_enums && !enums)) {
+            free(values);
+            free(enums);
+            release_fd(dev);
+            return make_error_atom(env, "enomem");
+        }
+
+        prop.values_ptr = (uint64_t)(uintptr_t)values;
+        if (want_enums) {
+            prop.enum_blob_ptr = (uint64_t)(uintptr_t)enums;
+        } else {
+            prop.count_enum_blobs = 0;
+        }
+
+        if (drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &prop) != 0) {
+            int err = errno;
+            free(values);
+            free(enums);
+            release_fd(dev);
+            return make_error_errno(env, err);
+        }
+
+        if (prop.count_values <= alloc_values &&
+            (!want_enums || prop.count_enum_blobs <= alloc_enums)) {
+            break;
+        }
+        free(values); values = NULL;
+        free(enums); enums = NULL;
+        if (attempt == PHOSPHOR_MAX_RETRY - 1) {
+            release_fd(dev);
+            return make_error_errno(env, EAGAIN);
+        }
     }
 
-    uint64_t *values = prop.count_values ? (uint64_t *)calloc(prop.count_values, sizeof(uint64_t)) : NULL;
-    struct drm_mode_property_enum *enums = prop.count_enum_blobs ? (struct drm_mode_property_enum *)calloc(prop.count_enum_blobs, sizeof(struct drm_mode_property_enum)) : NULL;
+    release_fd(dev);
 
-    prop.values_ptr = (uint64_t)(uintptr_t)values;
-    if (prop.flags & (DRM_MODE_PROP_ENUM | DRM_MODE_PROP_BITMASK)) {
-        prop.enum_blob_ptr = (uint64_t)(uintptr_t)enums;
-    } else {
-        prop.count_enum_blobs = 0;
-    }
-
-    if (drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &prop) != 0) {
-        int err = errno;
-        free(values);
-        free(enums);
-        return make_error_errno(env, err);
-    }
+    uint32_t safe_vals = values ? min_u32(prop.count_values, alloc_values) : 0;
+    uint32_t safe_enums = enums ? min_u32(prop.count_enum_blobs, alloc_enums) : 0;
 
     ERL_NIF_TERM enum_list = enif_make_list(env, 0);
     if (enums && (prop.flags & (DRM_MODE_PROP_ENUM | DRM_MODE_PROP_BITMASK))) {
-        for (uint32_t i = prop.count_enum_blobs; i > 0; i--) {
+        for (uint32_t i = safe_enums; i > 0; i--) {
             ERL_NIF_TERM ename = make_binary_from_str(env, enums[i - 1].name, DRM_PROP_NAME_LEN);
             ERL_NIF_TERM pair = enif_make_tuple2(env, ename, enif_make_uint64(env, enums[i - 1].value));
             enum_list = enif_make_list_cell(env, pair, enum_list);
@@ -886,7 +1306,7 @@ static ERL_NIF_TERM nif_device_get_property(ErlNifEnv *env, int argc, const ERL_
         enif_make_uint(env, prop.prop_id),
         enif_make_uint(env, prop.flags),
         make_binary_from_str(env, prop.name, DRM_PROP_NAME_LEN),
-        make_u64_list(env, values, prop.count_values),
+        make_u64_list(env, values, safe_vals),
         enum_list
     };
 
@@ -907,24 +1327,50 @@ static ERL_NIF_TERM nif_device_get_blob(ErlNifEnv *env, int argc, const ERL_NIF_
         !enif_get_uint(env, argv[1], &blob_id)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
-    struct drm_mode_get_blob blob;
-    memset(&blob, 0, sizeof(blob));
-    blob.blob_id = blob_id;
-    if (drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) != 0) {
-        return make_error_errno(env, errno);
-    }
-
-    ERL_NIF_TERM bin;
-    unsigned char *dst = enif_make_new_binary(env, blob.length, &bin);
-    if (blob.length > 0) {
-        blob.data = (uint64_t)(uintptr_t)dst;
+    for (int attempt = 0; attempt < PHOSPHOR_MAX_RETRY; attempt++) {
+        struct drm_mode_get_blob blob;
+        memset(&blob, 0, sizeof(blob));
+        blob.blob_id = blob_id;
         if (drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) != 0) {
-            return make_error_errno(env, errno);
+            int err = errno;
+            release_fd(dev);
+            return make_error_errno(env, err);
         }
+
+        uint32_t orig_len = blob.length;
+        if (orig_len == 0) {
+            release_fd(dev);
+            ERL_NIF_TERM empty_bin;
+            enif_make_new_binary(env, 0, &empty_bin);
+            return enif_make_tuple2(env, ATOM_OK, empty_bin);
+        }
+
+        uint8_t *tmp = (uint8_t *)calloc(1, orig_len);
+        if (!tmp) {
+            release_fd(dev);
+            return make_error_atom(env, "enomem");
+        }
+        blob.data = (uint64_t)(uintptr_t)tmp;
+        if (drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) != 0) {
+            int err = errno;
+            free(tmp);
+            release_fd(dev);
+            return make_error_errno(env, err);
+        }
+
+        if (blob.length == orig_len) {
+            release_fd(dev);
+            ERL_NIF_TERM bin = make_binary_from_bytes(env, tmp, orig_len);
+            free(tmp);
+            return enif_make_tuple2(env, ATOM_OK, bin);
+        }
+        free(tmp);
     }
-    return enif_make_tuple2(env, ATOM_OK, bin);
+
+    release_fd(dev);
+    return make_error_errno(env, EAGAIN);
 }
 
 static ERL_NIF_TERM nif_device_create_blob(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
@@ -936,14 +1382,20 @@ static ERL_NIF_TERM nif_device_create_blob(ErlNifEnv *env, int argc, const ERL_N
         !enif_inspect_iolist_as_binary(env, argv[1], &data)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (data.size == 0 || data.size > UINT32_MAX) {
+        return make_error_atom(env, "einval");
+    }
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     struct drm_mode_create_blob cb;
     memset(&cb, 0, sizeof(cb));
     cb.data = (uint64_t)(uintptr_t)data.data;
     cb.length = (uint32_t)data.size;
-    if (drm_ioctl(fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &cb) != 0) {
-        return make_error_errno(env, errno);
+    int ret = drm_ioctl(fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &cb);
+    int err = errno;
+    release_fd(dev);
+    if (ret != 0) {
+        return make_error_errno(env, err);
     }
     return enif_make_tuple2(env, ATOM_OK, enif_make_uint(env, cb.blob_id));
 }
@@ -957,13 +1409,16 @@ static ERL_NIF_TERM nif_device_destroy_blob(ErlNifEnv *env, int argc, const ERL_
         !enif_get_uint(env, argv[1], &blob_id)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     struct drm_mode_destroy_blob db;
     memset(&db, 0, sizeof(db));
     db.blob_id = blob_id;
-    if (drm_ioctl(fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &db) != 0) {
-        return make_error_errno(env, errno);
+    int ret = drm_ioctl(fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &db);
+    int err = errno;
+    release_fd(dev);
+    if (ret != 0) {
+        return make_error_errno(env, err);
     }
     return ATOM_OK;
 }
@@ -982,9 +1437,11 @@ static ERL_NIF_TERM nif_device_atomic_commit(ErlNifEnv *env, int argc, const ERL
         !enif_get_uint64(env, argv[3], &user_data)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (count_objs > PHOSPHOR_MAX_ATOMIC_OBJS) {
+        return make_error_atom(env, "einval");
+    }
 
-    /* First pass: validate structure and count total props */
+    /* First pass: validate structure and overflow-safe total prop count */
     uint32_t total_props = 0;
     ERL_NIF_TERM cur = argv[1];
     ERL_NIF_TERM head, tail;
@@ -997,9 +1454,14 @@ static ERL_NIF_TERM nif_device_atomic_commit(ErlNifEnv *env, int argc, const ERL
             !enif_get_list_length(env, elems[1], &nprops)) {
             return enif_make_badarg(env);
         }
+        if (nprops > PHOSPHOR_MAX_ATOMIC_PROPS - total_props) {
+            return make_error_atom(env, "einval");
+        }
         total_props += nprops;
         cur = tail;
     }
+
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     uint32_t *objs = count_objs ? (uint32_t *)calloc(count_objs, sizeof(uint32_t)) : NULL;
     uint32_t *count_props = count_objs ? (uint32_t *)calloc(count_objs, sizeof(uint32_t)) : NULL;
@@ -1011,18 +1473,27 @@ static ERL_NIF_TERM nif_device_atomic_commit(ErlNifEnv *env, int argc, const ERL
         free(count_props);
         free(props);
         free(prop_vals);
+        release_fd(dev);
         return make_error_atom(env, "enomem");
     }
 
-    /* Second pass: populate arrays */
+    /* Second pass: populate arrays with strict bounds assertions */
     uint32_t oi = 0, pi = 0;
     cur = argv[1];
     while (enif_get_list_cell(env, cur, &head, &tail)) {
         int arity;
         const ERL_NIF_TERM *elems;
         unsigned int obj_id;
-        enif_get_tuple(env, head, &arity, &elems);
-        enif_get_uint(env, elems[0], &obj_id);
+        if (oi >= count_objs ||
+            !enif_get_tuple(env, head, &arity, &elems) || arity != 2 ||
+            !enif_get_uint(env, elems[0], &obj_id)) {
+            free(objs);
+            free(count_props);
+            free(props);
+            free(prop_vals);
+            release_fd(dev);
+            return enif_make_badarg(env);
+        }
         objs[oi] = obj_id;
 
         uint32_t obj_pcount = 0;
@@ -1033,13 +1504,15 @@ static ERL_NIF_TERM nif_device_atomic_commit(ErlNifEnv *env, int argc, const ERL
             const ERL_NIF_TERM *pelems;
             unsigned int prop_id;
             ErlNifUInt64 prop_val;
-            if (!enif_get_tuple(env, phead, &parity, &pelems) || parity != 2 ||
+            if (pi >= total_props ||
+                !enif_get_tuple(env, phead, &parity, &pelems) || parity != 2 ||
                 !enif_get_uint(env, pelems[0], &prop_id) ||
                 !enif_get_uint64(env, pelems[1], &prop_val)) {
                 free(objs);
                 free(count_props);
                 free(props);
                 free(prop_vals);
+                release_fd(dev);
                 return enif_make_badarg(env);
             }
             props[pi] = prop_id;
@@ -1065,6 +1538,7 @@ static ERL_NIF_TERM nif_device_atomic_commit(ErlNifEnv *env, int argc, const ERL
 
     int ret = drm_ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &atomic);
     int err = errno;
+    release_fd(dev);
 
     free(objs);
     free(count_props);
@@ -1088,14 +1562,17 @@ static ERL_NIF_TERM nif_device_wait_vblank(ErlNifEnv *env, int argc, const ERL_N
         !enif_get_uint(env, argv[2], &sequence)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     union drm_wait_vblank vbl;
     memset(&vbl, 0, sizeof(vbl));
     vbl.request.type = (enum drm_vblank_seq_type)type_flags;
     vbl.request.sequence = sequence;
-    if (drm_ioctl(fd, DRM_IOCTL_WAIT_VBLANK, &vbl) != 0) {
-        return make_error_errno(env, errno);
+    int ret = drm_ioctl(fd, DRM_IOCTL_WAIT_VBLANK, &vbl);
+    int err = errno;
+    release_fd(dev);
+    if (ret != 0) {
+        return make_error_errno(env, err);
     }
 
     uint64_t ts_ns = (uint64_t)vbl.reply.tval_sec * 1000000000ULL +
@@ -1120,19 +1597,73 @@ static ERL_NIF_TERM nif_device_select_events(ErlNifEnv *env, int argc, const ERL
         return enif_make_badarg(env);
     }
 
+    ErlNifPid self_pid;
+    if (!enif_self(env, &self_pid)) {
+        return make_error_atom(env, "no_calling_process");
+    }
+
+    int had_old_mon = 0;
+    ErlNifMonitor old_mon;
+    int fd_to_select = -1;
+
     enif_mutex_lock(dev->lock);
     if (dev->closed || dev->fd < 0) {
         enif_mutex_unlock(dev->lock);
         return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
     }
-    int ret = enif_select(env, (ErlNifEvent)dev->fd, ERL_NIF_SELECT_READ, dev, NULL, ATOM_READ_TAG);
+    if (dev->has_monitor) {
+        had_old_mon = 1;
+        old_mon = dev->select_mon;
+        dev->has_monitor = 0;
+    }
+    if (enif_monitor_process(env, dev, &self_pid, &dev->select_mon) == 0) {
+        dev->has_monitor = 1;
+    }
+    fd_to_select = dev->fd;
+    int ret = enif_select(env, (ErlNifEvent)fd_to_select, ERL_NIF_SELECT_READ, dev, NULL, ATOM_READ_TAG);
     if (ret >= 0) {
         dev->selected = 1;
+        dev->ever_selected = 1;
     }
     enif_mutex_unlock(dev->lock);
 
+    if (had_old_mon) {
+        enif_demonitor_process(env, dev, &old_mon);
+    }
+
     if (ret < 0) {
         return make_error_atom(env, "select_failed");
+    }
+    return ATOM_OK;
+}
+
+static ERL_NIF_TERM nif_device_cancel_select(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    phosphor_dev_t *dev;
+    if (argc != 1 || !enif_get_resource(env, argv[0], DEV_RES_TYPE, (void **)&dev)) {
+        return enif_make_badarg(env);
+    }
+
+    int fd_to_cancel = -1;
+    int had_mon = 0;
+    ErlNifMonitor mon_copy;
+
+    enif_mutex_lock(dev->lock);
+    if (dev->has_monitor) {
+        had_mon = 1;
+        mon_copy = dev->select_mon;
+        dev->has_monitor = 0;
+    }
+    if (!dev->closed && dev->selected && dev->fd >= 0) {
+        fd_to_cancel = dev->fd;
+        dev->selected = 0;
+    }
+    enif_mutex_unlock(dev->lock);
+
+    if (had_mon) {
+        enif_demonitor_process(env, dev, &mon_copy);
+    }
+    if (fd_to_cancel >= 0) {
+        enif_select(env, (ErlNifEvent)fd_to_cancel, ERL_NIF_SELECT_STOP, dev, NULL, ATOM_OK);
     }
     return ATOM_OK;
 }
@@ -1143,82 +1674,103 @@ static ERL_NIF_TERM nif_device_read_events(ErlNifEnv *env, int argc, const ERL_N
     if (argc != 1 || !enif_get_resource(env, argv[0], DEV_RES_TYPE, (void **)&dev)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
-
-    uint8_t buf[4096];
-    ssize_t n = read(fd, buf, sizeof(buf));
-    if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return enif_make_tuple2(env, ATOM_OK, enif_make_list(env, 0));
-        }
-        return make_error_errno(env, errno);
-    }
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     ERL_NIF_TERM rev_list = enif_make_list(env, 0);
-    size_t off = 0;
-    while (off + sizeof(struct drm_event) <= (size_t)n) {
-        struct drm_event ev;
-        memcpy(&ev, buf + off, sizeof(ev));
-        if (ev.length < sizeof(struct drm_event) || off + ev.length > (size_t)n) {
+    uint32_t event_count = 0;
+
+    while (event_count < PHOSPHOR_MAX_EVENTS_PER_READ) {
+        uint8_t buf[4096];
+        ssize_t n;
+        do {
+            n = read(fd, buf, sizeof(buf));
+        } while (n < 0 && errno == EINTR);
+
+        if (n < 0) {
+            int err = errno;
+            if (err == EAGAIN || err == EWOULDBLOCK) {
+                break;
+            }
+            release_fd(dev);
+            return make_error_errno(env, err);
+        }
+        if (n == 0) {
             break;
         }
-        if ((ev.type == DRM_EVENT_VBLANK || ev.type == DRM_EVENT_FLIP_COMPLETE) &&
-            ev.length >= sizeof(struct drm_event_vblank)) {
-            struct drm_event_vblank v;
-            memcpy(&v, buf + off, sizeof(v));
-            uint64_t ts_ns = (uint64_t)v.tv_sec * 1000000000ULL +
-                             (uint64_t)v.tv_usec * 1000ULL;
-            ERL_NIF_TERM keys[5] = {
-                enif_make_atom(env, "type"),
-                enif_make_atom(env, "crtc_id"),
-                enif_make_atom(env, "sequence"),
-                enif_make_atom(env, "timestamp_ns"),
-                enif_make_atom(env, "user_data")
-            };
-            ERL_NIF_TERM vals[5] = {
-                ev.type == DRM_EVENT_FLIP_COMPLETE ? ATOM_FLIP_COMPLETE : ATOM_VBLANK,
-                enif_make_uint(env, v.crtc_id),
-                enif_make_uint(env, v.sequence),
-                enif_make_uint64(env, ts_ns),
-                enif_make_uint64(env, v.user_data)
-            };
-            ERL_NIF_TERM map;
-            enif_make_map_from_arrays(env, keys, vals, 5, &map);
-            rev_list = enif_make_list_cell(env, map, rev_list);
-        } else if (ev.type == DRM_EVENT_CRTC_SEQUENCE &&
-                   ev.length >= sizeof(struct drm_event_crtc_sequence)) {
-            struct drm_event_crtc_sequence s;
-            memcpy(&s, buf + off, sizeof(s));
-            ERL_NIF_TERM keys[4] = {
-                enif_make_atom(env, "type"),
-                enif_make_atom(env, "sequence"),
-                enif_make_atom(env, "timestamp_ns"),
-                enif_make_atom(env, "user_data")
-            };
-            ERL_NIF_TERM vals[4] = {
-                ATOM_CRTC_SEQUENCE,
-                enif_make_uint64(env, s.sequence),
-                enif_make_int64(env, s.time_ns),
-                enif_make_uint64(env, s.user_data)
-            };
-            ERL_NIF_TERM map;
-            enif_make_map_from_arrays(env, keys, vals, 4, &map);
-            rev_list = enif_make_list_cell(env, map, rev_list);
-        } else {
-            ERL_NIF_TERM keys[2] = {
-                enif_make_atom(env, "type"),
-                enif_make_atom(env, "raw_type")
-            };
-            ERL_NIF_TERM vals[2] = {
-                ATOM_UNKNOWN,
-                enif_make_uint(env, ev.type)
-            };
-            ERL_NIF_TERM map;
-            enif_make_map_from_arrays(env, keys, vals, 2, &map);
-            rev_list = enif_make_list_cell(env, map, rev_list);
+
+        size_t off = 0;
+        while (off + sizeof(struct drm_event) <= (size_t)n &&
+               event_count < PHOSPHOR_MAX_EVENTS_PER_READ) {
+            struct drm_event ev;
+            memcpy(&ev, buf + off, sizeof(ev));
+            if (ev.length < sizeof(struct drm_event) || ev.length > (size_t)n - off) {
+                break;
+            }
+            if ((ev.type == DRM_EVENT_VBLANK || ev.type == DRM_EVENT_FLIP_COMPLETE) &&
+                ev.length >= sizeof(struct drm_event_vblank)) {
+                struct drm_event_vblank v;
+                memcpy(&v, buf + off, sizeof(v));
+                uint64_t ts_ns = (uint64_t)v.tv_sec * 1000000000ULL +
+                                 (uint64_t)v.tv_usec * 1000ULL;
+                ERL_NIF_TERM keys[5] = {
+                    enif_make_atom(env, "type"),
+                    enif_make_atom(env, "crtc_id"),
+                    enif_make_atom(env, "sequence"),
+                    enif_make_atom(env, "timestamp_ns"),
+                    enif_make_atom(env, "user_data")
+                };
+                ERL_NIF_TERM vals[5] = {
+                    ev.type == DRM_EVENT_FLIP_COMPLETE ? ATOM_FLIP_COMPLETE : ATOM_VBLANK,
+                    enif_make_uint(env, v.crtc_id),
+                    enif_make_uint(env, v.sequence),
+                    enif_make_uint64(env, ts_ns),
+                    enif_make_uint64(env, v.user_data)
+                };
+                ERL_NIF_TERM map;
+                enif_make_map_from_arrays(env, keys, vals, 5, &map);
+                rev_list = enif_make_list_cell(env, map, rev_list);
+                event_count++;
+#ifdef DRM_EVENT_CRTC_SEQUENCE
+            } else if (ev.type == DRM_EVENT_CRTC_SEQUENCE &&
+                       ev.length >= sizeof(struct drm_event_crtc_sequence)) {
+                struct drm_event_crtc_sequence s;
+                memcpy(&s, buf + off, sizeof(s));
+                ERL_NIF_TERM keys[4] = {
+                    enif_make_atom(env, "type"),
+                    enif_make_atom(env, "sequence"),
+                    enif_make_atom(env, "timestamp_ns"),
+                    enif_make_atom(env, "user_data")
+                };
+                ERL_NIF_TERM vals[4] = {
+                    ATOM_CRTC_SEQUENCE,
+                    enif_make_uint64(env, s.sequence),
+                    enif_make_int64(env, s.time_ns),
+                    enif_make_uint64(env, s.user_data)
+                };
+                ERL_NIF_TERM map;
+                enif_make_map_from_arrays(env, keys, vals, 4, &map);
+                rev_list = enif_make_list_cell(env, map, rev_list);
+                event_count++;
+#endif
+            } else {
+                ERL_NIF_TERM keys[2] = {
+                    enif_make_atom(env, "type"),
+                    enif_make_atom(env, "raw_type")
+                };
+                ERL_NIF_TERM vals[2] = {
+                    ATOM_UNKNOWN,
+                    enif_make_uint(env, ev.type)
+                };
+                ERL_NIF_TERM map;
+                enif_make_map_from_arrays(env, keys, vals, 2, &map);
+                rev_list = enif_make_list_cell(env, map, rev_list);
+                event_count++;
+            }
+            off += ev.length;
         }
-        off += ev.length;
     }
+
+    release_fd(dev);
 
     ERL_NIF_TERM ordered;
     enif_make_reverse_list(env, rev_list, &ordered);
@@ -1243,7 +1795,7 @@ static ERL_NIF_TERM nif_buffer_create_dumb(ErlNifEnv *env, int argc, const ERL_N
     if (width == 0 || height == 0 || (bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32)) {
         return make_error_atom(env, "einval");
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     struct drm_mode_create_dumb cd;
     memset(&cd, 0, sizeof(cd));
@@ -1251,7 +1803,20 @@ static ERL_NIF_TERM nif_buffer_create_dumb(ErlNifEnv *env, int argc, const ERL_N
     cd.height = height;
     cd.bpp = bpp;
     if (drm_ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) != 0) {
-        return make_error_errno(env, errno);
+        int err = errno;
+        release_fd(dev);
+        return make_error_errno(env, err);
+    }
+
+    uint64_t min_row_bytes = (uint64_t)width * (uint64_t)(bpp / 8U);
+    if (cd.size == 0 || cd.size > (uint64_t)SIZE_MAX ||
+        (uint64_t)cd.pitch < min_row_bytes ||
+        cd.pitch == 0 ||
+        (uint64_t)height > cd.size / (uint64_t)cd.pitch) {
+        struct drm_mode_destroy_dumb dd = {.handle = cd.handle};
+        drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+        release_fd(dev);
+        return make_error_atom(env, "erange");
     }
 
     struct drm_mode_fb_cmd2 fb;
@@ -1266,6 +1831,7 @@ static ERL_NIF_TERM nif_buffer_create_dumb(ErlNifEnv *env, int argc, const ERL_N
         int err = errno;
         struct drm_mode_destroy_dumb dd = {.handle = cd.handle};
         drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+        release_fd(dev);
         return make_error_errno(env, err);
     }
 
@@ -1277,6 +1843,7 @@ static ERL_NIF_TERM nif_buffer_create_dumb(ErlNifEnv *env, int argc, const ERL_N
         drm_ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id);
         struct drm_mode_destroy_dumb dd = {.handle = cd.handle};
         drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+        release_fd(dev);
         return make_error_errno(env, err);
     }
 
@@ -1286,6 +1853,7 @@ static ERL_NIF_TERM nif_buffer_create_dumb(ErlNifEnv *env, int argc, const ERL_N
         drm_ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id);
         struct drm_mode_destroy_dumb dd = {.handle = cd.handle};
         drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+        release_fd(dev);
         return make_error_errno(env, err);
     }
     memset(map, 0, (size_t)cd.size);
@@ -1296,6 +1864,7 @@ static ERL_NIF_TERM nif_buffer_create_dumb(ErlNifEnv *env, int argc, const ERL_N
         drm_ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id);
         struct drm_mode_destroy_dumb dd = {.handle = cd.handle};
         drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+        release_fd(dev);
         return make_error_atom(env, "enomem");
     }
     memset(buf, 0, sizeof(*buf));
@@ -1306,6 +1875,22 @@ static ERL_NIF_TERM nif_buffer_create_dumb(ErlNifEnv *env, int argc, const ERL_N
         drm_ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id);
         struct drm_mode_destroy_dumb dd = {.handle = cd.handle};
         drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+        release_fd(dev);
+        return make_error_atom(env, "enomem");
+    }
+
+    enif_mutex_lock(dev->lock);
+    int tracked = gem_ref_inc_locked(dev, cd.handle);
+    enif_mutex_unlock(dev->lock);
+    if (!tracked) {
+        enif_mutex_destroy(buf->lock);
+        buf->lock = NULL;
+        enif_release_resource(buf);
+        munmap(map, (size_t)cd.size);
+        drm_ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id);
+        struct drm_mode_destroy_dumb dd = {.handle = cd.handle};
+        drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
+        release_fd(dev);
         return make_error_atom(env, "enomem");
     }
 
@@ -1323,6 +1908,8 @@ static ERL_NIF_TERM nif_buffer_create_dumb(ErlNifEnv *env, int argc, const ERL_N
     buf->map = (uint8_t *)map;
     buf->is_dumb = 1;
     buf->destroyed = 0;
+
+    release_fd(dev);
 
     ERL_NIF_TERM buf_term = enif_make_resource(env, buf);
     enif_release_resource(buf);
@@ -1377,6 +1964,68 @@ static ERL_NIF_TERM nif_buffer_write(ErlNifEnv *env, int argc, const ERL_NIF_TER
     return ATOM_OK;
 }
 
+static ERL_NIF_TERM nif_buffer_write_rows(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    phosphor_buf_t *buf;
+    ErlNifBinary data;
+    unsigned int src_stride, x, y, w, h;
+
+    if (argc != 7 ||
+        !enif_get_resource(env, argv[0], BUF_RES_TYPE, (void **)&buf) ||
+        !enif_inspect_iolist_as_binary(env, argv[1], &data) ||
+        !enif_get_uint(env, argv[2], &src_stride) ||
+        !enif_get_uint(env, argv[3], &x) ||
+        !enif_get_uint(env, argv[4], &y) ||
+        !enif_get_uint(env, argv[5], &w) ||
+        !enif_get_uint(env, argv[6], &h)) {
+        return enif_make_badarg(env);
+    }
+
+    enif_mutex_lock(buf->lock);
+    if (buf->destroyed || buf->map == NULL) {
+        enif_mutex_unlock(buf->lock);
+        return make_error_atom(env, "not_mapped");
+    }
+
+    if (w == 0 || h == 0) {
+        enif_mutex_unlock(buf->lock);
+        return ATOM_OK;
+    }
+
+    if (x >= buf->width || y >= buf->height ||
+        w > buf->width - x || h > buf->height - y) {
+        enif_mutex_unlock(buf->lock);
+        return make_error_atom(env, "out_of_bounds");
+    }
+
+    uint64_t bpp_bytes = (uint64_t)(buf->bpp / 8U);
+    uint64_t row_bytes = (uint64_t)w * bpp_bytes;
+    uint64_t eff_stride = src_stride == 0 ? row_bytes : (uint64_t)src_stride;
+    if (eff_stride < row_bytes) {
+        enif_mutex_unlock(buf->lock);
+        return make_error_atom(env, "einval");
+    }
+
+    uint64_t needed = (uint64_t)(h - 1U) * eff_stride + row_bytes;
+    if (needed > (uint64_t)data.size) {
+        enif_mutex_unlock(buf->lock);
+        return make_error_atom(env, "out_of_bounds");
+    }
+
+    size_t x_off = (size_t)x * (size_t)bpp_bytes;
+    for (uint32_t row = 0; row < h; row++) {
+        size_t dst_off = (size_t)(y + row) * (size_t)buf->pitch + x_off;
+        size_t src_off = (size_t)row * (size_t)eff_stride;
+        if (dst_off > (size_t)buf->size || (size_t)row_bytes > (size_t)buf->size - dst_off) {
+            enif_mutex_unlock(buf->lock);
+            return make_error_atom(env, "out_of_bounds");
+        }
+        memcpy(buf->map + dst_off, data.data + src_off, (size_t)row_bytes);
+    }
+
+    enif_mutex_unlock(buf->lock);
+    return ATOM_OK;
+}
+
 static ERL_NIF_TERM nif_buffer_read(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     phosphor_buf_t *buf;
     ErlNifUInt64 offset;
@@ -1394,7 +2043,7 @@ static ERL_NIF_TERM nif_buffer_read(ErlNifEnv *env, int argc, const ERL_NIF_TERM
         enif_mutex_unlock(buf->lock);
         return make_error_atom(env, "not_mapped");
     }
-    if (offset > buf->size || len > buf->size - offset) {
+    if (offset > buf->size || len > buf->size - offset || len > (uint64_t)SIZE_MAX) {
         enif_mutex_unlock(buf->lock);
         return make_error_atom(env, "out_of_bounds");
     }
@@ -1409,35 +2058,41 @@ static ERL_NIF_TERM nif_buffer_read(ErlNifEnv *env, int argc, const ERL_NIF_TERM
 
 static void fill_rect_raw(phosphor_buf_t *buf, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t pixel) {
     if (x >= buf->width || y >= buf->height || w == 0 || h == 0) return;
-    if (x + w > buf->width) w = buf->width - x;
-    if (y + h > buf->height) h = buf->height - y;
+    if (w > buf->width - x) w = buf->width - x;
+    if (h > buf->height - y) h = buf->height - y;
 
     if (buf->bpp == 32) {
         for (uint32_t row = y; row < y + h; row++) {
-            uint32_t *line = (uint32_t *)(buf->map + (size_t)row * buf->pitch);
+            uint32_t *line = (uint32_t *)(buf->map + (size_t)row * (size_t)buf->pitch);
             for (uint32_t col = x; col < x + w; col++) {
                 line[col] = pixel;
             }
         }
     } else if (buf->bpp == 16) {
-        uint16_t p16 = (uint16_t)(pixel & 0xFFFF);
+        uint16_t p16 = (uint16_t)(pixel & 0xFFFFU);
         for (uint32_t row = y; row < y + h; row++) {
-            uint16_t *line = (uint16_t *)(buf->map + (size_t)row * buf->pitch);
+            uint16_t *line = (uint16_t *)(buf->map + (size_t)row * (size_t)buf->pitch);
             for (uint32_t col = x; col < x + w; col++) {
                 line[col] = p16;
             }
         }
     } else if (buf->bpp == 24) {
-        uint8_t b0 = (uint8_t)(pixel & 0xFF);
-        uint8_t b1 = (uint8_t)((pixel >> 8) & 0xFF);
-        uint8_t b2 = (uint8_t)((pixel >> 16) & 0xFF);
+        uint8_t b0 = (uint8_t)(pixel & 0xFFU);
+        uint8_t b1 = (uint8_t)((pixel >> 8) & 0xFFU);
+        uint8_t b2 = (uint8_t)((pixel >> 16) & 0xFFU);
         for (uint32_t row = y; row < y + h; row++) {
-            uint8_t *line = buf->map + (size_t)row * buf->pitch + (size_t)x * 3;
+            uint8_t *line = buf->map + (size_t)row * (size_t)buf->pitch + (size_t)x * 3;
             for (uint32_t col = 0; col < w; col++) {
-                line[col * 3 + 0] = b0;
-                line[col * 3 + 1] = b1;
-                line[col * 3 + 2] = b2;
+                line[(size_t)col * 3 + 0] = b0;
+                line[(size_t)col * 3 + 1] = b1;
+                line[(size_t)col * 3 + 2] = b2;
             }
+        }
+    } else if (buf->bpp == 8) {
+        uint8_t p8 = (uint8_t)(pixel & 0xFFU);
+        for (uint32_t row = y; row < y + h; row++) {
+            uint8_t *line = buf->map + (size_t)row * (size_t)buf->pitch + (size_t)x;
+            memset(line, p8, (size_t)w);
         }
     }
 }
@@ -1462,6 +2117,26 @@ static ERL_NIF_TERM nif_buffer_fill_rect(ErlNifEnv *env, int argc, const ERL_NIF
         return make_error_atom(env, "not_mapped");
     }
     fill_rect_raw(buf, x, y, w, h, pixel);
+    enif_mutex_unlock(buf->lock);
+    return ATOM_OK;
+}
+
+static ERL_NIF_TERM nif_buffer_clear(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    phosphor_buf_t *buf;
+    unsigned int pixel;
+
+    if (argc != 2 ||
+        !enif_get_resource(env, argv[0], BUF_RES_TYPE, (void **)&buf) ||
+        !enif_get_uint(env, argv[1], &pixel)) {
+        return enif_make_badarg(env);
+    }
+
+    enif_mutex_lock(buf->lock);
+    if (buf->destroyed || buf->map == NULL) {
+        enif_mutex_unlock(buf->lock);
+        return make_error_atom(env, "not_mapped");
+    }
+    fill_rect_raw(buf, 0, 0, buf->width, buf->height, pixel);
     enif_mutex_unlock(buf->lock);
     return ATOM_OK;
 }
@@ -1503,59 +2178,58 @@ static ERL_NIF_TERM nif_buffer_fill_smpte(ErlNifEnv *env, int argc, const ERL_NI
         return make_error_atom(env, "not_mapped");
     }
 
-    /* Top 70%: 7 classic SMPTE color bars (White, Yellow, Cyan, Green, Magenta, Red, Blue) */
     static const uint16_t top_bars[7][3] = {
-        {1023, 1023, 1023}, /* White */
-        {1023, 1023,    0}, /* Yellow */
-        {   0, 1023, 1023}, /* Cyan */
-        {   0, 1023,    0}, /* Green */
-        {1023,    0, 1023}, /* Magenta */
-        {1023,    0,    0}, /* Red */
-        {   0,    0, 1023}  /* Blue */
+        {1023, 1023, 1023},
+        {1023, 1023,    0},
+        {   0, 1023, 1023},
+        {   0, 1023,    0},
+        {1023,    0, 1023},
+        {1023,    0,    0},
+        {   0,    0, 1023}
     };
 
-    uint32_t top_h = (buf->height * 7) / 10;
-    uint32_t ramp_h = (buf->height * 15) / 100;
+    uint32_t top_h = (uint32_t)(((uint64_t)buf->height * 7ULL) / 10ULL);
+    uint32_t ramp_h = (uint32_t)(((uint64_t)buf->height * 15ULL) / 100ULL);
     uint32_t bot_y = top_h + ramp_h;
     uint32_t bot_h = buf->height - bot_y;
 
     for (uint32_t i = 0; i < 7; i++) {
-        uint32_t x0 = (buf->width * i) / 7;
-        uint32_t x1 = (buf->width * (i + 1)) / 7;
+        uint32_t x0 = (uint32_t)(((uint64_t)buf->width * (uint64_t)i) / 7ULL);
+        uint32_t x1 = (uint32_t)(((uint64_t)buf->width * (uint64_t)(i + 1U)) / 7ULL);
         uint32_t px = pack_rgb(buf->fourcc, top_bars[i][0], top_bars[i][1], top_bars[i][2]);
         fill_rect_raw(buf, x0, 0, x1 - x0, top_h, px);
     }
 
-    /* Middle 15%: smooth full-width 10-bit grayscale ramp (0..1023) */
     if (buf->bpp == 32) {
         for (uint32_t row = top_h; row < top_h + ramp_h; row++) {
-            uint32_t *line = (uint32_t *)(buf->map + (size_t)row * buf->pitch);
+            uint32_t *line = (uint32_t *)(buf->map + (size_t)row * (size_t)buf->pitch);
             for (uint32_t col = 0; col < buf->width; col++) {
-                uint32_t v = (buf->width > 1) ? ((col * 1023U) / (buf->width - 1U)) : 0U;
+                uint32_t v = (buf->width > 1)
+                                 ? (uint32_t)(((uint64_t)col * 1023ULL) / (uint64_t)(buf->width - 1U))
+                                 : 0U;
                 line[col] = pack_rgb(buf->fourcc, v, v, v);
             }
         }
     } else {
         for (uint32_t i = 0; i < 16; i++) {
-            uint32_t x0 = (buf->width * i) / 16;
-            uint32_t x1 = (buf->width * (i + 1)) / 16;
+            uint32_t x0 = (uint32_t)(((uint64_t)buf->width * (uint64_t)i) / 16ULL);
+            uint32_t x1 = (uint32_t)(((uint64_t)buf->width * (uint64_t)(i + 1U)) / 16ULL);
             uint32_t v = (i * 1023U) / 15U;
             fill_rect_raw(buf, x0, top_h, x1 - x0, ramp_h, pack_rgb(buf->fourcc, v, v, v));
         }
     }
 
-    /* Bottom 15%: black / white / black / pure RGB reference patches */
     static const uint16_t bot_patches[6][3] = {
-        {   0,    0,    0}, /* Pure Black */
-        {1023, 1023, 1023}, /* Pure White */
-        {   0,    0,    0}, /* Pure Black */
-        {1023,    0,    0}, /* Pure Red */
-        {   0, 1023,    0}, /* Pure Green */
-        {   0,    0, 1023}  /* Pure Blue */
+        {   0,    0,    0},
+        {1023, 1023, 1023},
+        {   0,    0,    0},
+        {1023,    0,    0},
+        {   0, 1023,    0},
+        {   0,    0, 1023}
     };
     for (uint32_t i = 0; i < 6; i++) {
-        uint32_t x0 = (buf->width * i) / 6;
-        uint32_t x1 = (buf->width * (i + 1)) / 6;
+        uint32_t x0 = (uint32_t)(((uint64_t)buf->width * (uint64_t)i) / 6ULL);
+        uint32_t x1 = (uint32_t)(((uint64_t)buf->width * (uint64_t)(i + 1U)) / 6ULL);
         uint32_t px = pack_rgb(buf->fourcc, bot_patches[i][0], bot_patches[i][1], bot_patches[i][2]);
         fill_rect_raw(buf, x0, bot_y, x1 - x0, bot_h, px);
     }
@@ -1573,27 +2247,112 @@ static ERL_NIF_TERM nif_buffer_export_dmabuf(ErlNifEnv *env, int argc, const ERL
         !enif_get_resource(env, argv[1], BUF_RES_TYPE, (void **)&buf)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     enif_mutex_lock(buf->lock);
     if (buf->destroyed || buf->handles[0] == 0) {
         enif_mutex_unlock(buf->lock);
         return make_error_atom(env, "destroyed");
     }
-    uint32_t handle = buf->handles[0];
-    enif_mutex_unlock(buf->lock);
+    if (buf->dev != dev) {
+        enif_mutex_unlock(buf->lock);
+        return make_error_atom(env, "device_mismatch");
+    }
+    if (!acquire_fd(dev, &fd)) {
+        enif_mutex_unlock(buf->lock);
+        return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    }
 
     struct drm_prime_handle ph;
     memset(&ph, 0, sizeof(ph));
-    ph.handle = handle;
+    ph.handle = buf->handles[0];
     ph.flags = DRM_CLOEXEC | DRM_RDWR;
-    if (drm_ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph) != 0) {
-        return make_error_errno(env, errno);
+    int ret = drm_ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph);
+    int err = errno;
+    uint64_t buf_size = buf->size;
+
+    release_fd(dev);
+    enif_mutex_unlock(buf->lock);
+
+    if (ret != 0) {
+        return make_error_errno(env, err);
     }
-    return enif_make_tuple2(env, ATOM_OK, enif_make_int(env, ph.fd));
+
+    if (buf_size == 0) {
+        off_t end = lseek(ph.fd, 0, SEEK_END);
+        if (end > 0) {
+            buf_size = (uint64_t)end;
+        }
+    }
+
+    phosphor_dmabuf_t *dmabuf = enif_alloc_resource(DMABUF_RES_TYPE, sizeof(phosphor_dmabuf_t));
+    if (!dmabuf) {
+        close(ph.fd);
+        return make_error_atom(env, "enomem");
+    }
+    memset(dmabuf, 0, sizeof(*dmabuf));
+    dmabuf->fd = -1;
+    dmabuf->lock = enif_mutex_create("phosphor_dmabuf");
+    if (!dmabuf->lock) {
+        enif_release_resource(dmabuf);
+        close(ph.fd);
+        return make_error_atom(env, "enomem");
+    }
+    dmabuf->fd = ph.fd;
+    dmabuf->closed = 0;
+    dmabuf->size = buf_size;
+
+    ERL_NIF_TERM dmabuf_term = enif_make_resource(env, dmabuf);
+    enif_release_resource(dmabuf);
+
+    return enif_make_tuple2(
+        env,
+        ATOM_OK,
+        enif_make_tuple3(env, dmabuf_term, enif_make_int(env, ph.fd), enif_make_uint64(env, buf_size))
+    );
 }
 
-static void close_unique_gem_handles(int fd, const uint32_t *handles, int count) {
+static ERL_NIF_TERM nif_dmabuf_close(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    phosphor_dmabuf_t *dmabuf;
+    if (argc != 1 || !enif_get_resource(env, argv[0], DMABUF_RES_TYPE, (void **)&dmabuf)) {
+        return enif_make_badarg(env);
+    }
+
+    int fd_to_close = -1;
+    enif_mutex_lock(dmabuf->lock);
+    if (!dmabuf->closed && dmabuf->fd >= 0) {
+        fd_to_close = dmabuf->fd;
+        dmabuf->fd = -1;
+        dmabuf->closed = 1;
+    }
+    enif_mutex_unlock(dmabuf->lock);
+
+    if (fd_to_close >= 0) {
+        close(fd_to_close);
+    }
+    return ATOM_OK;
+}
+
+static ERL_NIF_TERM nif_dmabuf_fd(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    phosphor_dmabuf_t *dmabuf;
+    if (argc != 1 || !enif_get_resource(env, argv[0], DMABUF_RES_TYPE, (void **)&dmabuf)) {
+        return enif_make_badarg(env);
+    }
+
+    enif_mutex_lock(dmabuf->lock);
+    int fd = dmabuf->closed ? -1 : dmabuf->fd;
+    enif_mutex_unlock(dmabuf->lock);
+
+    if (fd < 0) {
+        return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    }
+    return enif_make_tuple2(env, ATOM_OK, enif_make_int(env, fd));
+}
+
+static void rollback_imported_handles(phosphor_dev_t *dev, int fd, const uint32_t *handles, int count) {
+    uint32_t to_close[4] = {0, 0, 0, 0};
+    int to_close_cnt = 0;
+
+    enif_mutex_lock(dev->lock);
     for (int i = 0; i < count; i++) {
         uint32_t h = handles[i];
         if (h == 0) continue;
@@ -1604,12 +2363,17 @@ static void close_unique_gem_handles(int fd, const uint32_t *handles, int count)
                 break;
             }
         }
-        if (!dup) {
-            struct drm_gem_close gc;
-            memset(&gc, 0, sizeof(gc));
-            gc.handle = h;
-            drm_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
+        if (!dup && gem_ref_dec_locked(dev, h)) {
+            to_close[to_close_cnt++] = h;
         }
+    }
+    enif_mutex_unlock(dev->lock);
+
+    for (int i = 0; i < to_close_cnt; i++) {
+        struct drm_gem_close gc;
+        memset(&gc, 0, sizeof(gc));
+        gc.handle = to_close[i];
+        drm_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
     }
 }
 
@@ -1631,7 +2395,7 @@ static ERL_NIF_TERM nif_buffer_import_dmabuf(ErlNifEnv *env, int argc, const ERL
     if (width == 0 || height == 0 || nplanes == 0 || nplanes > 4) {
         return make_error_atom(env, "einval");
     }
-    if (!get_open_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(dev, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     struct drm_mode_fb_cmd2 fb;
     memset(&fb, 0, sizeof(fb));
@@ -1654,11 +2418,12 @@ static ERL_NIF_TERM nif_buffer_import_dmabuf(ErlNifEnv *env, int argc, const ERL
         ErlNifUInt64 modifier;
 
         if (!enif_get_tuple(env, head, &arity, &elems) || arity != 4 ||
-            !enif_get_int(env, elems[0], &dmabuf_fd) ||
+            !enif_get_int(env, elems[0], &dmabuf_fd) || dmabuf_fd < 0 ||
             !enif_get_uint(env, elems[1], &pitch) ||
             !enif_get_uint(env, elems[2], &offset) ||
             !enif_get_uint64(env, elems[3], &modifier)) {
-            close_unique_gem_handles(fd, imported_handles, imported_count);
+            rollback_imported_handles(dev, fd, imported_handles, imported_count);
+            release_fd(dev);
             return enif_make_badarg(env);
         }
 
@@ -1667,8 +2432,27 @@ static ERL_NIF_TERM nif_buffer_import_dmabuf(ErlNifEnv *env, int argc, const ERL
         ph.fd = dmabuf_fd;
         if (drm_ioctl(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &ph) != 0) {
             int err = errno;
-            close_unique_gem_handles(fd, imported_handles, imported_count);
+            rollback_imported_handles(dev, fd, imported_handles, imported_count);
+            release_fd(dev);
             return make_error_errno(env, err);
+        }
+
+        int already_in_buf = 0;
+        for (int j = 0; j < imported_count; j++) {
+            if (imported_handles[j] == ph.handle) {
+                already_in_buf = 1;
+                break;
+            }
+        }
+        if (!already_in_buf) {
+            enif_mutex_lock(dev->lock);
+            int tracked = gem_ref_inc_locked(dev, ph.handle);
+            enif_mutex_unlock(dev->lock);
+            if (!tracked) {
+                rollback_imported_handles(dev, fd, imported_handles, imported_count);
+                release_fd(dev);
+                return make_error_atom(env, "enomem");
+            }
         }
 
         imported_handles[idx] = ph.handle;
@@ -1683,14 +2467,16 @@ static ERL_NIF_TERM nif_buffer_import_dmabuf(ErlNifEnv *env, int argc, const ERL
 
     if (drm_ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb) != 0) {
         int err = errno;
-        close_unique_gem_handles(fd, imported_handles, imported_count);
+        rollback_imported_handles(dev, fd, imported_handles, imported_count);
+        release_fd(dev);
         return make_error_errno(env, err);
     }
 
     phosphor_buf_t *buf = enif_alloc_resource(BUF_RES_TYPE, sizeof(phosphor_buf_t));
     if (!buf) {
         drm_ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id);
-        close_unique_gem_handles(fd, imported_handles, imported_count);
+        rollback_imported_handles(dev, fd, imported_handles, imported_count);
+        release_fd(dev);
         return make_error_atom(env, "enomem");
     }
     memset(buf, 0, sizeof(*buf));
@@ -1698,7 +2484,8 @@ static ERL_NIF_TERM nif_buffer_import_dmabuf(ErlNifEnv *env, int argc, const ERL
     if (!buf->lock) {
         enif_release_resource(buf);
         drm_ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id);
-        close_unique_gem_handles(fd, imported_handles, imported_count);
+        rollback_imported_handles(dev, fd, imported_handles, imported_count);
+        release_fd(dev);
         return make_error_atom(env, "enomem");
     }
 
@@ -1716,6 +2503,8 @@ static ERL_NIF_TERM nif_buffer_import_dmabuf(ErlNifEnv *env, int argc, const ERL
     buf->is_dumb = 0;
     buf->destroyed = 0;
 
+    release_fd(dev);
+
     ERL_NIF_TERM buf_term = enif_make_resource(env, buf);
     enif_release_resource(buf);
 
@@ -1728,32 +2517,18 @@ static ERL_NIF_TERM nif_buffer_import_dmabuf(ErlNifEnv *env, int argc, const ERL
     return enif_make_tuple2(env, ATOM_OK, tup);
 }
 
-static ERL_NIF_TERM nif_close_fd(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
-    int fd;
-    if (argc != 1 || !enif_get_int(env, argv[0], &fd)) {
-        return enif_make_badarg(env);
-    }
-    if (fd < 0) return make_error_atom(env, "ebadf");
-    if (close(fd) != 0) {
-        return make_error_errno(env, errno);
-    }
-    return ATOM_OK;
-}
-
-static int nif_load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
-    (void)priv_data;
-    (void)load_info;
-
+static int init_nif_state(ErlNifEnv *env, ErlNifResourceFlags flags) {
     ErlNifResourceTypeInit dev_init = {
         .dtor = dev_res_dtor,
         .stop = dev_res_stop,
-        .down = NULL,
+        .down = dev_res_down,
         .members = 3,
         .dyncall = NULL
     };
-    DEV_RES_TYPE = enif_init_resource_type(env, "phosphor_drm_device", &dev_init, ERL_NIF_RT_CREATE, NULL);
-    BUF_RES_TYPE = enif_open_resource_type(env, NULL, "phosphor_drm_buffer", buf_res_dtor, ERL_NIF_RT_CREATE, NULL);
-    if (!DEV_RES_TYPE || !BUF_RES_TYPE) {
+    DEV_RES_TYPE = enif_init_resource_type(env, "phosphor_drm_device", &dev_init, flags, NULL);
+    BUF_RES_TYPE = enif_open_resource_type(env, NULL, "phosphor_drm_buffer", buf_res_dtor, flags, NULL);
+    DMABUF_RES_TYPE = enif_open_resource_type(env, NULL, "phosphor_dmabuf", dmabuf_res_dtor, flags, NULL);
+    if (!DEV_RES_TYPE || !BUF_RES_TYPE || !DMABUF_RES_TYPE) {
         return -1;
     }
 
@@ -1770,36 +2545,53 @@ static int nif_load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
     return 0;
 }
 
+static int nif_load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
+    (void)priv_data;
+    (void)load_info;
+    return init_nif_state(env, ERL_NIF_RT_CREATE);
+}
+
+static int nif_upgrade(ErlNifEnv *env, void **priv_data, void **old_priv_data, ERL_NIF_TERM load_info) {
+    (void)priv_data;
+    (void)old_priv_data;
+    (void)load_info;
+    return init_nif_state(env, ERL_NIF_RT_CREATE | ERL_NIF_RT_TAKEOVER);
+}
+
 static ErlNifFunc nif_funcs[] = {
     {"device_open", 3, nif_device_open, ERL_NIF_DIRTY_JOB_IO_BOUND},
-    {"device_close", 1, nif_device_close, 0},
-    {"device_set_master", 1, nif_device_set_master, 0},
-    {"device_drop_master", 1, nif_device_drop_master, 0},
-    {"device_get_cap", 2, nif_device_get_cap, 0},
-    {"device_get_resources", 1, nif_device_get_resources, 0},
+    {"device_close", 1, nif_device_close, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"device_set_master", 1, nif_device_set_master, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"device_drop_master", 1, nif_device_drop_master, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"device_get_cap", 2, nif_device_get_cap, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"device_get_resources", 1, nif_device_get_resources, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"device_get_connector", 3, nif_device_get_connector, ERL_NIF_DIRTY_JOB_IO_BOUND},
-    {"device_get_encoder", 2, nif_device_get_encoder, 0},
-    {"device_get_crtc", 2, nif_device_get_crtc, 0},
-    {"device_get_plane_resources", 1, nif_device_get_plane_resources, 0},
-    {"device_get_plane", 2, nif_device_get_plane, 0},
-    {"device_get_object_properties", 3, nif_device_get_object_properties, 0},
-    {"device_get_property", 2, nif_device_get_property, 0},
-    {"device_get_blob", 2, nif_device_get_blob, 0},
-    {"device_create_blob", 2, nif_device_create_blob, 0},
-    {"device_destroy_blob", 2, nif_device_destroy_blob, 0},
+    {"device_get_encoder", 2, nif_device_get_encoder, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"device_get_crtc", 2, nif_device_get_crtc, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"device_get_plane_resources", 1, nif_device_get_plane_resources, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"device_get_plane", 2, nif_device_get_plane, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"device_get_object_properties", 3, nif_device_get_object_properties, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"device_get_property", 2, nif_device_get_property, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"device_get_blob", 2, nif_device_get_blob, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"device_create_blob", 2, nif_device_create_blob, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"device_destroy_blob", 2, nif_device_destroy_blob, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"device_atomic_commit", 4, nif_device_atomic_commit, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"device_wait_vblank", 3, nif_device_wait_vblank, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"device_select_events", 1, nif_device_select_events, 0},
-    {"device_read_events", 1, nif_device_read_events, 0},
+    {"device_cancel_select", 1, nif_device_cancel_select, 0},
+    {"device_read_events", 1, nif_device_read_events, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"buffer_create_dumb", 5, nif_buffer_create_dumb, ERL_NIF_DIRTY_JOB_IO_BOUND},
-    {"buffer_destroy", 1, nif_buffer_destroy, 0},
+    {"buffer_destroy", 1, nif_buffer_destroy, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"buffer_write", 3, nif_buffer_write, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"buffer_write_rows", 7, nif_buffer_write_rows, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"buffer_read", 3, nif_buffer_read, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"buffer_fill_rect", 6, nif_buffer_fill_rect, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"buffer_clear", 2, nif_buffer_clear, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"buffer_fill_smpte", 1, nif_buffer_fill_smpte, ERL_NIF_DIRTY_JOB_CPU_BOUND},
-    {"buffer_export_dmabuf", 2, nif_buffer_export_dmabuf, 0},
-    {"buffer_import_dmabuf", 6, nif_buffer_import_dmabuf, 0},
-    {"close_fd", 1, nif_close_fd, 0}
+    {"buffer_export_dmabuf", 2, nif_buffer_export_dmabuf, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"buffer_import_dmabuf", 6, nif_buffer_import_dmabuf, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"dmabuf_close", 1, nif_dmabuf_close, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"dmabuf_fd", 1, nif_dmabuf_fd, 0}
 };
 
-ERL_NIF_INIT(Elixir.Phosphor.NIF, nif_funcs, nif_load, NULL, NULL, NULL)
+ERL_NIF_INIT(Elixir.Phosphor.NIF, nif_funcs, nif_load, NULL, nif_upgrade, NULL)

@@ -49,6 +49,8 @@ defmodule Phosphor.ModeTest do
     assert byte_size(blob) == 68
     assert {:ok, decoded} = Mode.from_blob(blob)
     assert decoded == mode
+    assert to_string(mode) == "3840x2160@60.0Hz"
+    assert inspect(mode) == "#Phosphor.Mode<3840x2160@60.0Hz preferred>"
   end
 
   test "rejects malformed mode blobs" do
@@ -66,16 +68,18 @@ defmodule Phosphor.ModeTest do
     assert Mode.refresh_hz(interlaced) == 60.0
   end
 
-  test "finds preferred, resolution, and refresh-rate modes" do
-    m4k = sample_4k60()
-    m4k30 = %{m4k | clock: 266_640, vrefresh: 30, type: 0x40}
+  test "prefers highest refresh rate for {w, h} and closest refresh for {w, h, hz}" do
+    m4k30_pref = %{sample_4k60() | clock: 266_640, vrefresh: 30, type: 0x48}
+    m4k60_nonpref = %{sample_4k60() | type: 0x40}
+    m4k5994 = %{sample_4k60() | clock: 532_747, vrefresh: 60, type: 0x40}
     m1080 = sample_1080p60()
     m1080i = %{m1080 | flags: 0x15, type: 0x40}
-    modes = [m1080i, m4k30, m4k, m1080]
+    modes = [m1080i, m4k30_pref, m4k60_nonpref, m4k5994, m1080]
 
-    assert Mode.find(modes, :preferred) == {:ok, m4k}
-    assert Mode.find(modes, {3840, 2160}) == {:ok, m4k}
-    assert Mode.find(modes, {3840, 2160, 30}) == {:ok, m4k30}
+    assert Mode.find(modes, :preferred) == {:ok, m4k30_pref}
+    assert Mode.find(modes, {3840, 2160}) == {:ok, m4k60_nonpref}
+    assert Mode.find(modes, {3840, 2160, 59.94}) == {:ok, m4k5994}
+    assert Mode.find(modes, {3840, 2160, 30}) == {:ok, m4k30_pref}
     assert Mode.find(modes, {1920, 1080, 60}) == {:ok, m1080}
     assert Mode.find(modes, {2560, 1440}) == {:error, :mode_not_found}
     assert Mode.find([], :preferred) == {:error, :mode_not_found}

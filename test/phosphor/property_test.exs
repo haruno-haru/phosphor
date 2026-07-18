@@ -3,7 +3,7 @@ defmodule Phosphor.PropertyTest do
 
   alias Phosphor.Property
 
-  test "decodes enum property and resolves string names and integers" do
+  test "decodes enum property, exposes current enum_name/1, and resolves values" do
     prop =
       Property.from_raw(
         %{
@@ -17,6 +17,8 @@ defmodule Phosphor.PropertyTest do
       )
 
     assert prop.kind == :enum
+    assert Property.enum_name(prop) == "On"
+    assert inspect(prop) =~ "0 (\"On\")"
     assert Property.resolve_value(prop, "Off") == {:ok, 3}
     assert Property.resolve_value(prop, 1) == {:ok, 1}
 
@@ -24,7 +26,7 @@ defmodule Phosphor.PropertyTest do
              Property.resolve_value(prop, "Bogus")
   end
 
-  test "decodes signed range and bitmask properties" do
+  test "decodes signed range and bitmask properties and rejects out-of-range shifts/values" do
     signed =
       Property.from_raw(
         %{
@@ -41,6 +43,9 @@ defmodule Phosphor.PropertyTest do
     assert signed.value == -4
     assert Property.resolve_value(signed, -10) == {:ok, 0xFFFFFFFFFFFFFFF6}
 
+    assert {:error, {:invalid_property_value, "CRTC_X", _}} =
+             Property.resolve_value(signed, Bitwise.bsl(1, 64))
+
     bitmask =
       Property.from_raw(
         %{
@@ -48,13 +53,16 @@ defmodule Phosphor.PropertyTest do
           flags: 0x20,
           name: "rotation",
           values: [],
-          enums: [{"rotate-0", 0}, {"rotate-90", 1}, {"reflect-x", 4}]
+          enums: [{"rotate-0", 0}, {"rotate-90", 1}, {"reflect-x", 4}, {"bad-bit", 0x80000000}]
         },
         1
       )
 
     assert bitmask.kind == :bitmask
     assert Property.resolve_value(bitmask, ["rotate-90", "reflect-x"]) == {:ok, 0x12}
+
+    assert {:error, {:invalid_bitmask_shift, "rotation", 0x80000000}} =
+             Property.resolve_value(bitmask, ["bad-bit"])
   end
 
   test "detects immutable flag" do

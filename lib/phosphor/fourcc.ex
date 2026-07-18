@@ -1,6 +1,6 @@
 defmodule Phosphor.FourCC do
   @moduledoc """
-  DRM FourCC pixel format encoding, decoding, and bits-per-pixel helpers.
+  DRM FourCC pixel format encoding, decoding, validation, and bits-per-pixel helpers.
   """
 
   import Bitwise
@@ -36,7 +36,31 @@ defmodule Phosphor.FourCC do
   }
 
   @doc """
+  Parses a 4-character FourCC string or 32-bit unsigned integer into a DRM FourCC code.
+
+  ## Examples
+
+      iex> Phosphor.FourCC.parse("XR24")
+      {:ok, 0x34325258}
+
+      iex> Phosphor.FourCC.parse("BAD")
+      {:error, :invalid_fourcc}
+  """
+  @spec parse(name() | code() | term()) :: {:ok, code()} | {:error, :invalid_fourcc}
+  def parse(<<a, b, c, d>>) do
+    {:ok, a ||| b <<< 8 ||| c <<< 16 ||| d <<< 24}
+  end
+
+  def parse(code) when is_integer(code) and code >= 0 and code <= 0xFFFFFFFF do
+    {:ok, code}
+  end
+
+  def parse(_), do: {:error, :invalid_fourcc}
+
+  @doc """
   Encodes a 4-character FourCC string (or passes through an integer code).
+
+  Raises `ArgumentError` on invalid input. Use `parse/1` for non-raising validation.
 
   ## Examples
 
@@ -47,12 +71,11 @@ defmodule Phosphor.FourCC do
       0x30335241
   """
   @spec encode(name() | code()) :: code()
-  def encode(<<a, b, c, d>>) do
-    a ||| b <<< 8 ||| c <<< 16 ||| d <<< 24
-  end
-
-  def encode(code) when is_integer(code) and code >= 0 and code <= 0xFFFFFFFF do
-    code
+  def encode(input) do
+    case parse(input) do
+      {:ok, code} -> code
+      {:error, :invalid_fourcc} -> raise ArgumentError, "invalid FourCC: #{inspect(input)}"
+    end
   end
 
   @doc """
@@ -72,7 +95,9 @@ defmodule Phosphor.FourCC do
   Returns the bits-per-pixel for dumb buffer allocation of common single-plane formats.
   """
   @spec bpp(name() | code()) :: {:ok, pos_integer()} | {:error, :unknown_format}
-  def bpp(format) when is_integer(format), do: bpp(decode(format))
+  def bpp(format) when is_integer(format) and format >= 0 and format <= 0xFFFFFFFF do
+    bpp(decode(format))
+  end
 
   def bpp(format) when is_binary(format) do
     case Map.fetch(@known_bpp, format) do
@@ -80,6 +105,8 @@ defmodule Phosphor.FourCC do
       :error -> {:error, :unknown_format}
     end
   end
+
+  def bpp(_), do: {:error, :unknown_format}
 
   @doc """
   Packs an 8-bit sRGB/XRGB8888 pixel value for `XR24` or `AR24`.
@@ -90,10 +117,34 @@ defmodule Phosphor.FourCC do
   end
 
   @doc """
+  Packs an 8-bit XBGR8888/ABGR8888 pixel value for `XB24` or `AB24`.
+  """
+  @spec pack_xbgr8888(0..255, 0..255, 0..255, 0..255) :: non_neg_integer()
+  def pack_xbgr8888(r, g, b, a \\ 255) do
+    (a &&& 0xFF) <<< 24 ||| (b &&& 0xFF) <<< 16 ||| (g &&& 0xFF) <<< 8 ||| (r &&& 0xFF)
+  end
+
+  @doc """
   Packs a 10-bit per channel ARGB2101010 pixel value for `AR30` or `XR30`.
   """
   @spec pack_argb2101010(0..1023, 0..1023, 0..1023, 0..3) :: non_neg_integer()
   def pack_argb2101010(r10, g10, b10, a2 \\ 3) do
     (a2 &&& 0x3) <<< 30 ||| (r10 &&& 0x3FF) <<< 20 ||| (g10 &&& 0x3FF) <<< 10 ||| (b10 &&& 0x3FF)
+  end
+
+  @doc """
+  Packs a 10-bit per channel ABGR2101010 pixel value for `AB30` or `XB30`.
+  """
+  @spec pack_abgr2101010(0..1023, 0..1023, 0..1023, 0..3) :: non_neg_integer()
+  def pack_abgr2101010(r10, g10, b10, a2 \\ 3) do
+    (a2 &&& 0x3) <<< 30 ||| (b10 &&& 0x3FF) <<< 20 ||| (g10 &&& 0x3FF) <<< 10 ||| (r10 &&& 0x3FF)
+  end
+
+  @doc """
+  Packs an RGB565 16-bit pixel value for `RG16`.
+  """
+  @spec pack_rgb565(0..255, 0..255, 0..255) :: non_neg_integer()
+  def pack_rgb565(r, g, b) do
+    ((r &&& 0xFF) >>> 3) <<< 11 ||| ((g &&& 0xFF) >>> 2) <<< 5 ||| (b &&& 0xFF) >>> 3
   end
 end

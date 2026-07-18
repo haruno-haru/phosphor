@@ -11,18 +11,17 @@ defmodule Phosphor do
 
       {:ok, dev} = Phosphor.open("/dev/dri/card0")
       {:ok, topo} = Phosphor.topology(dev)
-      {:ok, %{connector: conn, crtc: crtc, plane: plane}} = Phosphor.Topology.pick_pipeline(topo)
-      {:ok, mode} = Phosphor.Mode.find(conn.modes, :preferred)
+      {:ok, pipeline} = Phosphor.Topology.pick_pipeline(topo)
+      {:ok, mode} = Phosphor.Mode.find(pipeline.connector.modes, :preferred)
       {:ok, buf} = Phosphor.Buffer.create_dumb(dev, mode.hdisplay, mode.vdisplay, fourcc: "XR24")
       :ok = Phosphor.Buffer.fill_smpte(buf)
 
-      {:ok, req} =
+      req =
         Phosphor.Atomic.new()
-        |> Phosphor.Atomic.set_connector(conn.id, crtc_id: crtc.id)
-        |> Phosphor.Atomic.set_plane(plane.id, buffer: buf, crtc_id: crtc.id)
-        |> Phosphor.Atomic.set_mode(dev, crtc.id, mode)
+        |> Phosphor.Atomic.set_pipeline(pipeline, mode: mode, buffer: buf)
 
-      :ok = Phosphor.Atomic.commit(req, dev, topology: topo, allow_modeset: true)
+      :ok = Phosphor.Atomic.test(req, dev, allow_modeset: true)
+      :ok = Phosphor.Atomic.commit(req, dev, allow_modeset: true)
   """
 
   alias Phosphor.{Connector, Device, EDID, Mode, NIF, Topology}
@@ -32,6 +31,12 @@ defmodule Phosphor do
   """
   @spec available?() :: boolean()
   def available?, do: NIF.loaded?()
+
+  @doc """
+  Returns the underlying NIF load failure reason when `available?/0` is `false`, or `nil`.
+  """
+  @spec load_error() :: term() | nil
+  def load_error, do: NIF.load_error()
 
   @doc """
   Lists available `/dev/dri/card*` device paths sorted numerically.
@@ -53,62 +58,65 @@ defmodule Phosphor do
   def open(path \\ "/dev/dri/card0", opts \\ []), do: Device.open(path, opts)
 
   @doc """
+  Opens a DRM card node, runs `fun.(dev)`, and guarantees `close/1` is called afterward.
+  """
+  @spec with_device(String.t(), keyword(), (Device.t() -> result)) :: result | {:error, term()}
+        when result: var
+  def with_device(path \\ "/dev/dri/card0", opts \\ [], fun),
+    do: Device.with_device(path, opts, fun)
+
+  @doc """
   Closes a DRM card node. Delegates to `Phosphor.Device.close/1`.
   """
   @spec close(Device.t()) :: :ok
   def close(%Device{} = dev), do: Device.close(dev)
 
   @doc """
-  Queries the full KMS topology of an open device. Delegates to `Phosphor.Topology.inspect/2`.
+  Queries the full KMS topology of an open device. Delegates to `Phosphor.Topology.discover/2`.
   """
   @spec topology(Device.t(), keyword()) :: {:ok, Topology.t()} | {:error, term()}
-  def topology(%Device{} = dev, opts \\ []), do: Topology.inspect(dev, opts)
+  def topology(%Device{} = dev, opts \\ []), do: Topology.discover(dev, opts)
 
   @doc """
   Returns a concise high-level summary of a DRM card, its driver, and connected displays.
   """
   @spec inspect_card(String.t()) :: {:ok, map()} | {:error, term()}
   def inspect_card(path \\ "/dev/dri/card0") do
-    with {:ok, dev} <- open(path) do
-      try do
-        with {:ok, topo} <- topology(dev) do
-          displays =
-            topo
-            |> Topology.connected_connectors()
-            |> Enum.map(fn %Connector{} = c ->
-              pref =
-                case Mode.find(c.modes, :preferred) do
-                  {:ok, m} -> "#{m.hdisplay}x#{m.vdisplay}@#{Mode.refresh_hz(m)}Hz"
-                  _ -> nil
-                end
+    with_device(path, [cache_properties: false], fn dev ->
+      with {:ok, topo} <- topology(dev) do
+        displays =
+          topo
+          |> Topology.connected_connectors()
+          |> Enum.map(fn %Connector{} = c ->
+            pref =
+              case Mode.find(c.modes, :preferred) do
+                {:ok, m} -> Mode.format(m)
+                _ -> nil
+              end
 
-              %{
-                id: c.id,
-                name: c.name,
-                monitor_name: c.edid && c.edid.monitor_name,
-                manufacturer: c.edid && c.edid.manufacturer,
-                preferred_mode: pref,
-                mode_count: length(c.modes),
-                hdr10?: match?(%EDID{hdr: %{hdr10?: true}}, c.edid),
-                hlg?: match?(%EDID{hdr: %{hlg?: true}}, c.edid),
-                cec_physical_address:
-                  c.edid && EDID.format_cec_address(c.edid.cec_physical_address)
-              }
-            end)
+            %{
+              id: c.id,
+              name: c.name,
+              monitor_name: c.edid && c.edid.monitor_name,
+              manufacturer: c.edid && c.edid.manufacturer,
+              preferred_mode: pref,
+              mode_count: length(c.modes),
+              hdr10: EDID.hdr10?(c.edid),
+              hlg: EDID.hlg?(c.edid),
+              cec_physical_address: c.edid && EDID.format_cec_address(c.edid.cec_physical_address)
+            }
+          end)
 
-          {:ok,
-           %{
-             path: path,
-             driver: dev.driver,
-             connectors: length(topo.connectors),
-             crtcs: length(topo.crtcs),
-             planes: length(topo.planes),
-             displays: displays
-           }}
-        end
-      after
-        close(dev)
+        {:ok,
+         %{
+           path: path,
+           driver: dev.driver,
+           connectors: length(topo.connectors),
+           crtcs: length(topo.crtcs),
+           planes: length(topo.planes),
+           displays: displays
+         }}
       end
-    end
+    end)
   end
 end

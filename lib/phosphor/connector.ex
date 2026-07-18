@@ -29,6 +29,7 @@ defmodule Phosphor.Connector do
     20 => "USB"
   }
 
+  @enforce_keys [:id, :name, :type, :type_name, :type_id, :status]
   defstruct [
     :id,
     :name,
@@ -36,14 +37,15 @@ defmodule Phosphor.Connector do
     :type_name,
     :type_id,
     :status,
-    :encoder_id,
-    :mm_width,
-    :mm_height,
+    encoder_id: nil,
+    mm_width: 0,
+    mm_height: 0,
     encoder_ids: [],
     modes: [],
     properties: %{},
     edid_raw: nil,
-    edid: nil
+    edid: nil,
+    edid_error: nil
   ]
 
   @type status :: :connected | :disconnected | :unknown
@@ -55,14 +57,15 @@ defmodule Phosphor.Connector do
           type_name: String.t(),
           type_id: non_neg_integer(),
           status: status(),
-          encoder_id: non_neg_integer(),
+          encoder_id: pos_integer() | nil,
           mm_width: non_neg_integer(),
           mm_height: non_neg_integer(),
           encoder_ids: [pos_integer()],
           modes: [Mode.t()],
           properties: %{optional(String.t()) => Property.t()},
           edid_raw: binary() | nil,
-          edid: EDID.t() | nil
+          edid: EDID.t() | nil,
+          edid_error: term() | nil
         }
 
   @doc false
@@ -76,13 +79,31 @@ defmodule Phosphor.Connector do
   def decode_status(_), do: :unknown
 
   @doc """
-  Returns the current `CRTC_ID` property value attached to this connector, or `0`.
+  Returns the current `CRTC_ID` property value attached to this connector, or `nil` when detached.
   """
-  @spec crtc_id(t()) :: non_neg_integer()
+  @spec crtc_id(t()) :: pos_integer() | nil
   def crtc_id(%__MODULE__{properties: props}) do
     case Map.get(props, "CRTC_ID") do
-      %Property{value: id} when is_integer(id) -> id
-      _ -> 0
+      %Property{value: id} when is_integer(id) and id > 0 -> id
+      _ -> nil
+    end
+  end
+
+  defimpl Inspect do
+    import Inspect.Algebra
+
+    def inspect(%Phosphor.Connector{id: id, name: name, status: status, modes: modes}, _opts) do
+      concat([
+        "#Phosphor.Connector<",
+        to_string(id),
+        " ",
+        name,
+        " ",
+        to_string(status),
+        " modes=",
+        to_string(length(modes)),
+        ">"
+      ])
     end
   end
 end

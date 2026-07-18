@@ -3,17 +3,18 @@ defmodule Phosphor.Plane do
   Represents a Linux DRM KMS plane (`:primary`, `:overlay`, or `:cursor`).
   """
 
-  alias Phosphor.Property
+  alias Phosphor.{FourCC, Property}
 
   @type plane_type :: :primary | :overlay | :cursor | :unknown
 
+  @enforce_keys [:id, :type]
   defstruct [
     :id,
     :type,
-    :crtc_id,
-    :fb_id,
-    :possible_crtcs,
-    :gamma_size,
+    crtc_id: nil,
+    fb_id: nil,
+    possible_crtcs: 0,
+    gamma_size: 0,
     formats: [],
     properties: %{}
   ]
@@ -21,8 +22,8 @@ defmodule Phosphor.Plane do
   @type t :: %__MODULE__{
           id: pos_integer(),
           type: plane_type(),
-          crtc_id: non_neg_integer(),
-          fb_id: non_neg_integer(),
+          crtc_id: pos_integer() | nil,
+          fb_id: pos_integer() | nil,
           possible_crtcs: non_neg_integer(),
           gamma_size: non_neg_integer(),
           formats: [String.t()],
@@ -41,10 +42,35 @@ defmodule Phosphor.Plane do
   end
 
   @doc """
-  Returns `true` if the plane supports the given FourCC pixel format string (e.g. `"XR24"`, `"AR30"`).
+  Returns `true` if the plane supports the given FourCC pixel format string or integer code.
   """
-  @spec supports_format?(t(), String.t()) :: boolean()
+  @spec supports_format?(t(), String.t() | non_neg_integer()) :: boolean()
   def supports_format?(%__MODULE__{formats: formats}, fourcc) when is_binary(fourcc) do
     fourcc in formats
+  end
+
+  def supports_format?(%__MODULE__{formats: formats}, code)
+      when is_integer(code) and code >= 0 and code <= 0xFFFFFFFF do
+    FourCC.decode(code) in formats
+  end
+
+  def supports_format?(%__MODULE__{}, _other), do: false
+
+  defimpl Inspect do
+    import Inspect.Algebra
+
+    def inspect(%Phosphor.Plane{id: id, type: type, crtc_id: crtc_id, formats: fmts}, _opts) do
+      concat([
+        "#Phosphor.Plane<",
+        to_string(id),
+        " ",
+        to_string(type),
+        " crtc=",
+        Kernel.inspect(crtc_id),
+        " formats=",
+        to_string(length(fmts)),
+        ">"
+      ])
+    end
   end
 end

@@ -6,12 +6,12 @@ Linux DRM/KMS atomic modesetting, DMA-BUF scanout, EDID, and HDR10 library for E
 
 ## Features
 
-- **Pure Linux DRM UAPI NIF**: Zero external shared library dependencies; safe NIF resource destructors clean up `munmap`, `RMFB`, GEM handles, and file descriptors automatically.
-- **Full KMS Topology Discovery**: Introspects connectors, encoders, CRTCs, universal planes, pixel formats, modes, and full property metadata (ranges, enums, bitmasks, blobs).
-- **Pure-Elixir EDID & CTA-861 Parser**: Extracts manufacturer PNP ID, monitor name, HDMI CEC physical address, HDMI Forum 2.0 capabilities, BT.2020 colorimetry, and HDR10/HLG static metadata.
-- **Zero-Copy Buffers & DMA-BUF (`PRIME`)**: Allocates CPU-mapped dumb buffers (`XR24`, `AR24`, `AR30`, `XR30`, `RG16`, ...) with fast native fill helpers, exports DMA-BUF fds (`PRIME_HANDLE_TO_FD`), and imports external DMA-BUF fds (`PRIME_FD_TO_HANDLE` + `ADDFB2`) from GPU, video codec, or 2D blitter workers.
-- **Atomic Modesetting & Non-Blocking Page Flips**: Functional `Phosphor.Atomic` builder with automatic property name resolution, 16.16 fixed-point `SRC_*` scaling, temporary blob lifecycle tracking, and `enif_select`-driven asynchronous `FLIP_COMPLETE` / `VBLANK` events.
-- **Standard Linux HDR10 & Pluggable Driver Profiles**: Encodes and decodes 32-byte `struct hdr_output_metadata` (CTA-861.3 Static Metadata Type 1) blobs for mainline KMS drivers, and provides the `Phosphor.DriverProfile` behaviour for SoC-specific driver extensions in separate board companion libraries.
+- **Pure Linux DRM UAPI NIF**: Zero external shared library dependencies (`libc.so.6` only); refcounted file descriptors and GEM handles, process-monitored `enif_select` teardown, and GC-managed `Phosphor.DmaBuf` descriptors prevent leaks and crashes.
+- **Full KMS Topology Discovery**: Introspects connectors, encoders, CRTCs, universal planes, pixel formats, modes, and property metadata, with cached property lookups on `Phosphor.Device` for zero-ioctl 60 FPS commits.
+- **Pure-Elixir EDID & CTA-861 Parser**: Extracts manufacturer PNP ID, sanitized monitor name, hex HDMI CEC physical address, HDMI Forum 2.0 capabilities, BT.2020 colorimetry, luminance nits, and HDR10/HLG static metadata.
+- **Zero-Copy Buffers & DMA-BUF (`PRIME`)**: Allocates CPU-mapped dumb buffers (`XR24`, `AR24`, `AR30`, `XR30`, `RG24`, `RG16`, `C8  `, ...) with stride-aware row blits (`write_rows/3`) and native fill helpers, exports GC-managed `%Phosphor.DmaBuf{}` handles, and imports external DMA-BUF fds (`PRIME_FD_TO_HANDLE` + `ADDFB2`).
+- **Pure Functional Atomic Modesetting**: `Phosphor.Atomic` accumulates deferred mode/HDR blobs with zero kernel side effects until `test/3` or `commit/3`, automatically creating and cleaning up blobs in `try ... after` so `test` -> `commit` works reliably.
+- **Standard Linux HDR10 & Pluggable Driver Profiles**: Encodes and decodes 32-byte `struct hdr_output_metadata` blobs and automatically selects matching `Phosphor.DriverProfile` implementations via `matches?/1`.
 
 ## Installation
 
@@ -32,30 +32,26 @@ On non-Linux hosts (such as macOS), the native Linux NIF build is skipped automa
 ```elixir
 {:ok, dev} = Phosphor.open("/dev/dri/card0")
 {:ok, topo} = Phosphor.topology(dev)
-{:ok, %{connector: conn, crtc: crtc, plane: plane}} = Phosphor.Topology.pick_pipeline(topo)
-{:ok, mode} = Phosphor.Mode.find(conn.modes, :preferred)
+{:ok, pipeline} = Phosphor.Topology.pick_pipeline(topo)
+{:ok, mode} = Phosphor.Mode.find(pipeline.connector.modes, :preferred)
 {:ok, buf} = Phosphor.Buffer.create_dumb(dev, mode.hdisplay, mode.vdisplay, fourcc: "XR24")
 :ok = Phosphor.Buffer.fill_smpte(buf)
 
-{:ok, req} =
+req =
   Phosphor.Atomic.new()
-  |> Phosphor.Atomic.set_connector(conn.id, crtc_id: crtc.id)
-  |> Phosphor.Atomic.set_plane(plane.id, buffer: buf, crtc_id: crtc.id)
-  |> Phosphor.Atomic.set_mode(dev, crtc.id, mode)
+  |> Phosphor.Atomic.set_pipeline(pipeline, mode: mode, buffer: buf)
 
-:ok = Phosphor.Atomic.commit(req, dev, topology: topo, allow_modeset: true)
+:ok = Phosphor.Atomic.test(req, dev, allow_modeset: true)
+:ok = Phosphor.Atomic.commit(req, dev, allow_modeset: true)
 ```
 
 ### Non-Blocking 60 FPS Page Flips
 
 ```elixir
-:ok = Phosphor.Device.select_events(dev)
-
 :ok =
   Phosphor.Atomic.new()
-  |> Phosphor.Atomic.set_plane(plane.id, buffer: next_buf, crtc_id: crtc.id)
+  |> Phosphor.Atomic.set_plane(pipeline.plane, buffer: next_buf, crtc: pipeline.crtc)
   |> Phosphor.Atomic.commit(dev,
-    topology: topo,
     nonblock: true,
     page_flip_event: true,
     user_data: frame_number
@@ -65,9 +61,11 @@ On non-Linux hosts (such as macOS), the native Linux NIF build is skipped automa
   Phosphor.Device.wait_events(dev, 1_000)
 ```
 
+Inside a `GenServer`, call `Phosphor.Device.select_events(dev)` once and route messages in `handle_info/2` via `Phosphor.Device.handle_message(dev, msg)`.
+
 ### Custom Driver Profiles
 
-Board or SoC companion packages can implement `Phosphor.DriverProfile` to attach vendor-specific atomic properties (such as HDR dynamic range, wire pixel format, or plane EOTF) without coupling `Phosphor` to any specific SoC:
+Board or SoC companion packages can implement `Phosphor.DriverProfile` and register them via `config :phosphor, driver_profiles: [MyBoard.HDRProfile]` (or pass `profiles:` to `Phosphor.HDR.configure/3`):
 
 ```elixir
 defmodule MyBoard.HDRProfile do

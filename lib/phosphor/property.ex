@@ -1,6 +1,6 @@
 defmodule Phosphor.Property do
   @moduledoc """
-  DRM KMS object property metadata and enum value resolution.
+  DRM KMS object property metadata and enum/bitmask value resolution.
   """
 
   import Bitwise
@@ -15,6 +15,10 @@ defmodule Phosphor.Property do
   @prop_object 1 <<< 6
   @prop_signed_range 2 <<< 6
   @prop_atomic 0x80000000
+
+  @u64_max 0xFFFFFFFFFFFFFFFF
+  @i64_min -0x8000000000000000
+  @i64_max 0x7FFFFFFFFFFFFFFF
 
   @type kind :: :range | :signed_range | :enum | :bitmask | :blob | :object | :unknown
 
@@ -74,14 +78,31 @@ defmodule Phosphor.Property do
   def immutable?(%__MODULE__{flags: flags}), do: :immutable in flags
 
   @doc """
+  Returns the current enum name for an `:enum` property, or `nil` if unavailable.
+  """
+  @spec enum_name(t()) :: String.t() | nil
+  def enum_name(%__MODULE__{kind: :enum, value: val, enums: enums}) when is_integer(val) do
+    case List.keyfind(enums, val, 1) do
+      {name, ^val} -> name
+      nil -> nil
+    end
+  end
+
+  def enum_name(%__MODULE__{}), do: nil
+
+  @doc """
   Resolves an integer, boolean, enum name string, or list of bitmask names into a raw u64 value.
   """
   @spec resolve_value(t(), integer() | boolean() | String.t() | [String.t()]) ::
-          {:ok, non_neg_integer()} | {:error, {:invalid_property_value, String.t(), term()}}
-  def resolve_value(%__MODULE__{}, val) when is_integer(val) and val >= 0, do: {:ok, val}
+          {:ok, non_neg_integer()} | {:error, term()}
+  def resolve_value(%__MODULE__{}, val)
+      when is_integer(val) and val >= 0 and val <= @u64_max do
+    {:ok, val}
+  end
 
-  def resolve_value(%__MODULE__{kind: :signed_range}, val) when is_integer(val) do
-    {:ok, val &&& 0xFFFFFFFFFFFFFFFF}
+  def resolve_value(%__MODULE__{kind: :signed_range}, val)
+      when is_integer(val) and val >= @i64_min and val <= @i64_max do
+    {:ok, val &&& @u64_max}
   end
 
   def resolve_value(%__MODULE__{}, true), do: {:ok, 1}
@@ -90,8 +111,11 @@ defmodule Phosphor.Property do
   def resolve_value(%__MODULE__{kind: :enum, enums: enums, name: prop_name}, enum_name)
       when is_binary(enum_name) do
     case List.keyfind(enums, enum_name, 0) do
-      {^enum_name, val} -> {:ok, val}
-      nil -> {:error, {:invalid_property_value, prop_name, enum_name}}
+      {^enum_name, val} when is_integer(val) and val >= 0 and val <= @u64_max ->
+        {:ok, val}
+
+      _ ->
+        {:error, {:invalid_property_value, prop_name, enum_name}}
     end
   end
 
@@ -99,8 +123,14 @@ defmodule Phosphor.Property do
       when is_list(names) do
     Enum.reduce_while(names, {:ok, 0}, fn name, {:ok, acc} ->
       case List.keyfind(enums, name, 0) do
-        {^name, bit} -> {:cont, {:ok, acc ||| 1 <<< bit}}
-        nil -> {:halt, {:error, {:invalid_property_value, prop_name, name}}}
+        {^name, bit} when is_integer(bit) and bit >= 0 and bit <= 63 ->
+          {:cont, {:ok, acc ||| 1 <<< bit}}
+
+        {^name, bit} ->
+          {:halt, {:error, {:invalid_bitmask_shift, prop_name, bit}}}
+
+        nil ->
+          {:halt, {:error, {:invalid_property_value, prop_name, name}}}
       end
     end)
   end
@@ -136,4 +166,28 @@ defmodule Phosphor.Property do
 
   defp to_signed_64(u) when u >= 0x8000000000000000, do: u - 0x10000000000000000
   defp to_signed_64(u), do: u
+
+  defimpl Inspect do
+    import Inspect.Algebra
+
+    def inspect(%Phosphor.Property{id: id, name: name, kind: kind, value: val} = prop, _opts) do
+      rendered_val =
+        case Phosphor.Property.enum_name(prop) do
+          nil -> Kernel.inspect(val)
+          ename -> "#{val} (#{Kernel.inspect(ename)})"
+        end
+
+      concat([
+        "#Phosphor.Property<",
+        to_string(id),
+        " ",
+        Kernel.inspect(name),
+        " ",
+        to_string(kind),
+        "=",
+        rendered_val,
+        ">"
+      ])
+    end
+  end
 end

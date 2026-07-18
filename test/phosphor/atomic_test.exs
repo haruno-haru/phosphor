@@ -1,7 +1,19 @@
 defmodule Phosphor.AtomicTest do
   use ExUnit.Case, async: true
 
-  alias Phosphor.{Atomic, Buffer, Property, Topology}
+  alias Phosphor.{
+    Atomic,
+    Buffer,
+    Connector,
+    CRTC,
+    Device,
+    DriverProfile,
+    HDR,
+    Mode,
+    Plane,
+    Property,
+    Topology
+  }
 
   defmodule MockProfile do
     @behaviour Phosphor.DriverProfile
@@ -25,6 +37,22 @@ defmodule Phosphor.AtomicTest do
     conn_props = %{
       "CRTC_ID" =>
         Property.from_raw(%{id: 20, flags: 0x40, name: "CRTC_ID", values: [], enums: []}, 99),
+      "HDR_OUTPUT_METADATA" =>
+        Property.from_raw(
+          %{id: 149, flags: 0x10, name: "HDR_OUTPUT_METADATA", values: [], enums: []},
+          0
+        ),
+      "Colorspace" =>
+        Property.from_raw(
+          %{
+            id: 148,
+            flags: 0x08,
+            name: "Colorspace",
+            values: [0, 9],
+            enums: [{"Default", 0}, {"BT2020_RGB", 9}]
+          },
+          0
+        ),
       "dynamicrange" =>
         Property.from_raw(
           %{id: 150, flags: 0x02, name: "dynamicrange", values: [0, 31], enums: []},
@@ -85,8 +113,20 @@ defmodule Phosphor.AtomicTest do
     }
   end
 
-  test "compiles grouped object properties with 16.16 fixed-point SRC coordinates and last-write-wins" do
+  test "compiles grouped object properties with structs, 16.16 SRC coordinates, and last-write-wins" do
     topo = sample_topology()
+
+    conn = %Connector{
+      id: 146,
+      name: "HDMI-A-1",
+      type: 11,
+      type_name: "HDMI-A",
+      type_id: 1,
+      status: :connected
+    }
+
+    crtc = %CRTC{id: 99, index: 0}
+    plane = %Plane{id: 92, type: :primary, formats: ["XR24"]}
 
     buf = %Buffer{
       ref: make_ref(),
@@ -100,15 +140,25 @@ defmodule Phosphor.AtomicTest do
       kind: :dumb
     }
 
+    dev = %Device{
+      ref: make_ref(),
+      path: "/dev/dri/card0",
+      driver: %{name: "mock-drm"},
+      properties: topo.object_properties
+    }
+
     {:ok, req} =
       Atomic.new()
-      |> Atomic.set_connector(146, crtc_id: 99)
-      |> Atomic.set_crtc(99, active: false)
-      |> Atomic.set_crtc(99, active: true, mode_id: 500)
-      |> Atomic.set_plane(92, buffer: buf, crtc_id: 99)
-      |> Atomic.apply_profile(MockProfile, %{connector_id: 146, plane_id: 92}, dynamic_range: 2)
+      |> Atomic.set_connector(conn, crtc: crtc)
+      |> Atomic.set_crtc(crtc, active: false)
+      |> Atomic.set_crtc(crtc, active: true, mode_id: 500)
+      |> Atomic.set_plane(plane, buffer: buf, crtc: crtc)
+      |> HDR.configure(%{device: dev, connector: conn, plane: plane},
+        profiles: [MockProfile],
+        dynamic_range: 2
+      )
 
-    assert {:ok, grouped} = Atomic.compile(req, topo)
+    assert {:ok, grouped} = Atomic.compile(req, dev)
 
     assert [
              {92, plane_ops},
@@ -131,13 +181,63 @@ defmodule Phosphor.AtomicTest do
            }
   end
 
-  test "compiles raw numeric property IDs without a topology" do
+  test "pure set_mode and Standard HDR.configure queue deferred blobs cleanly" do
+    topo = sample_topology()
+
+    conn = %Connector{
+      id: 146,
+      name: "HDMI-A-1",
+      type: 11,
+      type_name: "HDMI-A",
+      type_id: 1,
+      status: :connected
+    }
+
+    crtc = %CRTC{id: 99, index: 0}
+    plane = %Plane{id: 92, type: :primary}
+
+    mode = %Mode{
+      clock: 533_280,
+      hdisplay: 3840,
+      hsync_start: 3888,
+      hsync_end: 3920,
+      htotal: 4000,
+      hskew: 0,
+      vdisplay: 2160,
+      vsync_start: 2163,
+      vsync_end: 2168,
+      vtotal: 2222,
+      vscan: 0,
+      vrefresh: 60,
+      flags: 0x05,
+      type: 0x48,
+      name: "3840x2160"
+    }
+
+    {:ok, req} =
+      Atomic.new()
+      |> Atomic.set_pipeline(%{connector: conn, crtc: crtc, plane: plane}, mode: mode)
+      |> HDR.configure(%{connector: conn, topology: topo}, mode: :hdr10)
+
+    assert inspect(req) =~ "deferred_blobs=2"
+    assert {:error, {:unmaterialized_blob, 99, "MODE_ID"}} = Atomic.compile(req, topo)
+  end
+
+  test "DriverProfile.select/2 matches registered profiles and falls back to Standard" do
+    assert DriverProfile.select(%{name: "mock-drm"}, [MockProfile]) == MockProfile
+    assert DriverProfile.select(%{name: "other-drm"}, [MockProfile]) == DriverProfile.Standard
+  end
+
+  test "compiles raw numeric property IDs without a topology and rejects out-of-range integers" do
     req =
       Atomic.new()
       |> Atomic.set_property(99, 22, true)
       |> Atomic.set_property(99, 23, 777)
 
     assert {:ok, [{99, [{22, 1}, {23, 777}]}]} = Atomic.compile(req)
+
+    bad = Atomic.new() |> Atomic.set_property(99, 22, Bitwise.bsl(1, 64))
+    assert {:error, {:invalid_raw_property_value, _}} = Atomic.compile(bad)
   end
 
   test "returns clear error when property name is missing or topology omitted" do
